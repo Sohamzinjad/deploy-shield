@@ -10,9 +10,23 @@ from evaluate_external import api_like, request_key, target
 from train import sha256
 from normalize_attack_benchmark import parse_request
 from payload_overlap import payload_key, training_payload_keys
+from shadow_indicators import indicators
+from normalize_microdata import values as microdata_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_offline_indicators_are_bounded_and_decode_iteratively(self):
+        self.assertTrue(indicators('/?path=%252e%252e%252f%252e%252e%252fetc')['traversal'])
+        self.assertTrue(indicators('/?x=%250d%250aSet-Cookie%3Avalue')['split_header'])
+        self.assertFalse(any(indicators('/search?q=ordinary+address').values()))
+        self.assertFalse(indicators('/search?q=laundry../bin')['traversal'])
+        self.assertFalse(indicators('/' + 'a' * 8192 + '/../../secret')['traversal'])
+
+    def test_microdata_overlap_values_cover_query_and_json(self):
+        request = {'url': '/api?q=long+example', 'body': '{"input": "another value"}'}
+        self.assertIn('long example', microdata_values(request))
+        self.assertIn('another value', microdata_values(request))
+
     def test_payload_overlap_ignores_case_and_known_encoding(self):
         self.assertEqual(payload_key('SELECT%20VALUE'), payload_key('select value'))
         rows = pd.DataFrame([{'url': '/?q=SELECT%20VALUE', 'body': '', 'headers': '{}'}])
@@ -149,6 +163,22 @@ class ExternalInputTests(unittest.TestCase):
             self.assertTrue(result3['rescue_development_mode'])
             self.assertTrue(all(g['no_longer_flagged'] == 0 for g in result3['groups']))
             self.assertEqual(result3['rescue_model_sha256'], sha256(candidate2 / 'candidate.pkl'))
+            shadow = root / 'shadow.json'
+            with_shadow = run(*base_args, '--rescue-development-mode', '--compare-with-rescue',
+                              '--shadow-indicators', '--shadow-development-mode', '--out', shadow)
+            self.assertEqual(with_shadow.returncode, 0, with_shadow.stderr)
+            shadow_result = json.loads(shadow.read_text())
+            self.assertTrue(shadow_result['compare_with_rescue'])
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in shadow_result['groups']))
+            shadow_reused = run(*base_args, '--rescue-development-mode', '--shadow-indicators',
+                                '--shadow-development-manifest', source / 'manifest.json',
+                                '--shadow-development-manifest', second_manifest, '--out', root / 'shadow-reused.json')
+            self.assertNotEqual(shadow_reused.returncode, 0)
+            self.assertIn('Shadow development source cannot be reused', shadow_reused.stderr)
+            shadow_sweep = run(*base_args, '--rescue-development-mode', '--shadow-indicators',
+                               '--shadow-development-mode', '--development-sweep', '--out', root / 'shadow-sweep.json')
+            self.assertNotEqual(shadow_sweep.returncode, 0)
+            self.assertIn('does not include shadow indicators', shadow_sweep.stderr)
 
 
 if __name__ == '__main__': unittest.main()

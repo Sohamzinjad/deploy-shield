@@ -17,6 +17,7 @@ from features import extract_for_columns, model_feature_columns
 from decision_scores import decision_scores, model_policy
 from train import augment_address_training, augment_benign_training, augment_command_training, load_dataset, sha256, website_training_rows, waf_development_rows
 from payload_overlap import payload_key, training_payload_keys
+from shadow_indicators import indicators
 
 
 def request_key(method, url, body):
@@ -53,10 +54,21 @@ def main():
     p.add_argument('--rescue-threshold', type=float, help='Frozen additional attack score threshold')
     p.add_argument('--rescue-development-manifest', type=Path, action='append', default=[], help='Sources used to choose rescue threshold')
     p.add_argument('--rescue-development-mode', action='store_true', help='Mark source as development while choosing rescue threshold')
+    p.add_argument('--shadow-indicators', action='store_true', help='Apply experimental offline URL indicators')
+    p.add_argument('--shadow-development-mode', action='store_true', help='Mark indicator selection as development')
+    p.add_argument('--shadow-development-manifest', type=Path, action='append', default=[])
+    p.add_argument('--compare-with-rescue', action='store_true', help='Compare against the primary candidate plus its rescue model')
     p.add_argument('--development-sweep', action='store_true', help='Inspect thresholds on development data only; never use on a final holdout')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     source = json.loads((args.source_dir / 'manifest.json').read_text())
+    if args.shadow_indicators and args.development_sweep:
+        raise ValueError('Primary threshold sweep does not include shadow indicators')
+    shadow_hashes = [sha256(path) for path in args.shadow_development_manifest]
+    if args.shadow_indicators and not args.shadow_development_mode:
+        if len(set(shadow_hashes)) < 2: raise ValueError('Final shadow scoring requires development manifests')
+        if sha256(args.source_dir / 'manifest.json') in shadow_hashes:
+            raise ValueError('Shadow development source cannot be reused as an independent test')
     for item in source['files']:
         if Path(item['name']).name != item['name'] or sha256(args.source_dir / item['name']) != item['sha256']:
             raise ValueError('Invalid external source filename or checksum')
@@ -151,6 +163,7 @@ def main():
                                  'label': label, 'api_like': kind == 'api_dataset' or api_like(url, headers),
                                  'category': record.get('category') if synthetic else None,
                                  'payload_key': record.get('payload_key'),
+                                 'shadow_indicators': indicators(url) if args.shadow_indicators else None,
                                  'features': extract_for_columns(method, url, headers, body, columns)})
             except (KeyError, TypeError, ValueError, AttributeError):
                 rejected['invalid'] += 1
@@ -162,6 +175,7 @@ def main():
     threshold = float(val['selected']['threshold'])
     flagged = eligible & (scores >= threshold)
     rescue_model_sha256 = None
+    rescue_flags = None
     if bool(args.rescue_candidate_dir) != (args.rescue_threshold is not None):
         raise ValueError('Rescue candidate and threshold must be supplied together')
     if args.rescue_candidate_dir:
@@ -188,8 +202,11 @@ def main():
             raise ValueError('Rescue candidate feature schema or split mismatch')
         rescue_probs = rescue['model'].predict_proba(x)
         _, rescue_scores, rescue_eligible = decision_scores(rescue_probs, rescue['model'].classes_, model_policy(rescue))
-        flagged |= rescue_eligible & (rescue_scores >= args.rescue_threshold)
+        rescue_flags = rescue_eligible & (rescue_scores >= args.rescue_threshold)
+        flagged |= rescue_flags
         rescue_model_sha256 = sha256(rescue_path)
+    if args.shadow_indicators:
+        flagged |= np.array([any(r['shadow_indicators'].values()) for r in all_rows], dtype=bool)
     baseline_flagged = None
     baseline_model_sha256 = None
     if bool(args.compare_candidate_dir) != bool(args.compare_validation_report):
@@ -229,7 +246,13 @@ def main():
         base_probs = baseline['model'].predict_proba(x)
         _, base_scores, base_eligible = decision_scores(base_probs, baseline['model'].classes_, model_policy(baseline))
         baseline_flagged = base_eligible & (base_scores >= float(compare_val['selected']['threshold']))
+        if args.compare_with_rescue:
+            if rescue_flags is None or sha256(compare_path) != sha256(model_path) or float(compare_val['selected']['threshold']) != threshold:
+                raise ValueError('Rescue comparison requires the matching primary model and threshold')
+            baseline_flagged |= rescue_flags
         baseline_model_sha256 = sha256(compare_path)
+    elif args.compare_with_rescue:
+        raise ValueError('Rescue comparison requires a comparison model')
     groups = []
     selectors = [('all', lambda r: True), ('api_like', lambda r: r['api_like']),
                  ('other', lambda r: not r['api_like'])]
@@ -286,6 +309,10 @@ def main():
               'rescue_model_sha256': rescue_model_sha256, 'rescue_threshold': args.rescue_threshold,
               'rescue_development_mode': args.rescue_development_mode,
               'rescue_development_manifest_hashes': [sha256(p) for p in args.rescue_development_manifest],
+              'compare_with_rescue': args.compare_with_rescue, 'shadow_indicators': args.shadow_indicators,
+              'shadow_code_sha256': sha256(ROOT / 'evaluation/shadow_indicators.py') if args.shadow_indicators else None,
+              'shadow_development_mode': args.shadow_development_mode,
+              'shadow_development_manifest_hashes': shadow_hashes,
               'comparison_threshold': float(compare_val['selected']['threshold']) if baseline_flagged is not None else None,
               'groups': groups, 'recorded_by_site': by_site, 'synthetic_by_category': by_category,
               'near_threshold': near_threshold, 'excluded': dict(rejected),
