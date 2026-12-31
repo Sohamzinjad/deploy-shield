@@ -1,6 +1,6 @@
 # DeployShield
 
-DeployShield is a single-host deployment demo with a security gateway. A user deploys a Git repository from the React dashboard; the control-plane API asks the internal build service to build and run it; the gateway sends each request to the ML classifier before proxying allowed traffic to the deployed container.
+DeployShield is a single-host deployment demo with a security gateway. A user deploys a Git repository from the React dashboard; the control-plane API asks the internal build service to build and run it; the gateway scores requests with the ML classifier before proxying them.
 
 It is a learning/demo project, not a production deployment platform. Its classifier uses lightweight request features and should complement—not replace—application security controls, rate limiting, and a maintained WAF.
 
@@ -20,11 +20,13 @@ Open `http://localhost:3000` and sign in with the `ADMIN_USER` and `ADMIN_PASSWO
 
 ```
 Browser → gateway → ML classifier → deployed container
-   │          └─ blocked requests → API security log
+   │          └─ observe mode: log would-block decisions
    └→ API → internal build service → Docker engine
 ```
 
 The API authenticates dashboard calls with JWTs. Gateway configuration requires an administrator JWT; gateway and build-service calls to the API require `INTERNAL_SERVICE_TOKEN`.
+
+`ML_MODE=observe` is the default: classifier failures and timeouts generate an `[ML ALERT]` log and requests continue. Monitor those logs with your logging/alerting system; the application does not send external alerts. `ML_MODE=enforce` blocks above-threshold classifications and returns 503 if classification fails. `ML_TIMEOUT_MS` defaults to 2000. This mode concerns the ML classifier only; it is not a substitute for a WAF or isolation. See [benchmark instructions](evaluation/README.md).
 
 ## Development checks
 

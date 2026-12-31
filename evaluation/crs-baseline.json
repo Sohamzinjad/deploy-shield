@@ -1,0 +1,14 @@
+{
+  "model_sha256": "83f27d5b2c0e49068b48f0a7a90db08ca68d8f4650c566b39cff7a906125ede2",
+  "threshold": 0.3,
+  "cases": {
+    "941100/1": {"label": "xss", "would_block": true},
+    "941100/3": {"label": "benign", "would_block": false},
+    "941100/4": {"label": "benign", "would_block": false},
+    "942100/1": {"label": "sqli", "would_block": true},
+    "942100/2": {"label": "sqli", "would_block": true},
+    "932120/1": {"label": "benign", "would_block": false},
+    "932120/2": {"label": "benign", "would_block": false},
+    "932120/4": {"label": "benign", "would_block": false}
+  }
+}

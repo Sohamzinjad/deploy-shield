@@ -10,6 +10,10 @@ const INTERNAL_SERVICE_TOKEN = process.env.INTERNAL_SERVICE_TOKEN || '';
 const JWT_SECRET = process.env.JWT_SECRET || 'development-only-change-me';
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || 'http://localhost:3000';
 let CONFIDENCE_THRESHOLD = parseFloat(process.env.CONFIDENCE_THRESHOLD || '0.8');
+const ML_MODE = process.env.ML_MODE || 'observe';
+if (!['observe', 'enforce'].includes(ML_MODE)) throw new Error('ML_MODE must be observe or enforce');
+const ML_TIMEOUT_MS = Number(process.env.ML_TIMEOUT_MS || 2000);
+if (!Number.isFinite(ML_TIMEOUT_MS) || ML_TIMEOUT_MS <= 0) throw new Error('ML_TIMEOUT_MS must be positive');
 
 // ── Latency tracking ─────────────────────────────────────────────────────────
 const MAX_LATENCY_SAMPLES = 1000;
@@ -102,7 +106,7 @@ app.get('/health', (req: Request, res: Response) => {
 
 // Latency & throughput stats endpoint
 app.get('/api/stats', (req: Request, res: Response) => {
-  res.json({ ...getLatencyStats(), confidence_threshold: CONFIDENCE_THRESHOLD });
+  res.json({ ...getLatencyStats(), confidence_threshold: CONFIDENCE_THRESHOLD, ml_mode: ML_MODE });
 });
 
 // Middleware: ML Classification and Security Interception
@@ -130,16 +134,19 @@ const mlSecurityMiddleware = async (req: Request, res: Response, next: NextFunct
     const mlResponse = await fetch(`${ML_SERVICE_URL}/classify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(ML_TIMEOUT_MS)
     });
     recordLatency(Date.now() - mlStart);
 
     if (!mlResponse.ok) {
       console.warn(`[Gateway Warning] ML service returned HTTP ${mlResponse.status}`);
+      if (ML_MODE === 'observe') { console.error('[ML ALERT] Classifier unavailable; request allowed in observation mode'); return next(); }
       return res.status(503).json({ error: 'Security classifier unavailable; request was not forwarded' });
     }
 
     const result: any = await mlResponse.json();
+    if (typeof result.is_malicious !== 'boolean' || typeof result.confidence !== 'number' || !Number.isFinite(result.confidence) || result.confidence < 0 || result.confidence > 1 || typeof result.label !== 'string') throw new Error('Invalid classifier response');
 
     // Record scored request telemetry in api-server
     fetch(`${API_SERVER_URL}/api/telemetry/scored`, {
@@ -154,6 +161,10 @@ const mlSecurityMiddleware = async (req: Request, res: Response, next: NextFunct
 
     // 2. Check if request is malicious above confidence threshold
     if (result.is_malicious && result.confidence >= CONFIDENCE_THRESHOLD) {
+      if (ML_MODE === 'observe') {
+        console.warn(`[ML OBSERVE] Would block request | Threat: ${result.label} | Score: ${result.confidence}`);
+        return next();
+      }
       console.warn(`[SECURITY BLOCK] Path: ${req.originalUrl} | Threat: ${result.label} | Score: ${result.confidence}`);
 
       // 3. Log event to api-server
@@ -188,6 +199,7 @@ const mlSecurityMiddleware = async (req: Request, res: Response, next: NextFunct
     next();
   } catch (err: any) {
     console.error('[Gateway Error] ML classification middleware error:', err.message);
+    if (ML_MODE === 'observe') { console.error('[ML ALERT] Classifier unavailable; request allowed in observation mode'); return next(); }
     return res.status(503).json({ error: 'Security classifier unavailable; request was not forwarded' });
   }
 };

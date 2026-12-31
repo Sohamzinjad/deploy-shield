@@ -31,3 +31,5 @@ ml-service/models/*.pkl
 # Environment Variables
 .env
 .env.local
+evaluation/private/
+.venv-evaluation/

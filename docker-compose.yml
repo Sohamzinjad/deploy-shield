@@ -52,9 +52,11 @@ services:
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN is required}
       CONFIDENCE_THRESHOLD: ${CONFIDENCE_THRESHOLD:-0.30}
+      ML_MODE: ${ML_MODE:-observe}
+      ML_TIMEOUT_MS: ${ML_TIMEOUT_MS:-2000}
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3000}
     depends_on:
-      ml-service: { condition: service_healthy }
+      ml-service: { condition: service_started }
       api-server: { condition: service_started }
     networks: [deployshield-net]
 

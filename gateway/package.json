@@ -5,6 +5,7 @@
   "main": "dist/src/index.js",
   "scripts": {
     "build": "tsc",
+    "test": "tsx --test test/*.test.ts",
     "start": "tsx src/index.ts",
     "dev": "tsx watch src/index.ts"
   },
