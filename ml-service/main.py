@@ -26,6 +26,8 @@ def load_model():
         try:
             bundle = joblib.load(MODEL_PATH)
             model_feature_columns(bundle)
+            if bundle.get('decision_policy', 'argmax') != 'argmax':
+                raise ValueError('Experimental decision policy is not supported by the live service')
             loaded_model_bundle = bundle
             print(f"[ML Service] Successfully loaded trained model from {MODEL_PATH}")
         except Exception as e:

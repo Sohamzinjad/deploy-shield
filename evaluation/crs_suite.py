@@ -52,16 +52,17 @@ def main():
     import joblib
     import pandas as pd
     from features import model_feature_columns, extract_for_columns
+    from decision_scores import decision_scores, model_policy
     cases = load_cases(args.crs)
     bundle = joblib.load(args.model)  # Trusted local artifacts only.
     columns = model_feature_columns(bundle)
     classifier = bundle['model']
     x = pd.DataFrame([extract_for_columns(**r['request'], columns=columns) for r in cases])[columns]
     probabilities = classifier.predict_proba(x)
+    labels, scores, eligible = decision_scores(probabilities, classifier.classes_, model_policy(bundle))
     for i, case in enumerate(cases):
-        j = probabilities[i].argmax()
-        label, score = str(classifier.classes_[j]).lower(), round(float(probabilities[i, j]), 4)
-        case['model'] = {'label': label, 'confidence': score, 'would_block': label != 'benign' and score >= args.threshold}
+        label, score = str(labels[i]).lower(), float(scores[i])
+        case['model'] = {'label': label, 'confidence': score, 'would_block': bool(eligible[i]) and score >= args.threshold}
         del case['request']
     model_hash = hashlib.sha256(args.model.read_bytes()).hexdigest()
     report = {'crs_commit': COMMIT, 'model_sha256': model_hash, 'threshold': args.threshold, 'cases': cases,

@@ -25,3 +25,5 @@ Legacy model bundles retain the original feature schema. A v2 candidate must car
 Optional training-only synthetic technical-text augmentation and a designated public website development set are available via `--augment-benign` and `--website-training-dir`. The full methodology, source terms, independent website results, and reasons not to deploy are in [website-api-evaluation.md](website-api-evaluation.md).
 
 `--augment-command` and `--waf-development` add explicitly marked, previously inspected development examples to training only. Their effect and the negative independent attack comparison are documented in [independent-attack-evaluation.md](independent-attack-evaluation.md). Do not use those WAF records as a held-out test.
+
+An offline `--decision-policy attack_mass` experiment is described in [probability-mass-evaluation.md](probability-mass-evaluation.md). The live service rejects that policy and the experiment did not satisfy the no-increase false-positive requirement. Continue using observation mode; no experimental candidate is automatically promoted.

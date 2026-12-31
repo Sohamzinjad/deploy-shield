@@ -189,6 +189,7 @@ def main():
     p.add_argument('--website-per-site', type=int, default=1000)
     p.add_argument('--waf-development', type=Path, help='Previously inspected WAF-Bench data used for training only')
     p.add_argument('--waf-repetitions', type=int, default=20)
+    p.add_argument('--decision-policy', choices=('argmax', 'attack_mass'), default='argmax')
     args = p.parse_args()
     if args.min_samples_leaf < 1:
         p.error('--min-samples-leaf must be positive')
@@ -234,16 +235,19 @@ def main():
                 'grouping': 'provided provenance group_id; no guarantee of semantic similarity',
                 'sklearn_version': sklearn.__version__, 'feature_columns': FEATURE_COLUMNS_V2,
                 'model_parameters': {'class_weight': args.class_weight, 'min_samples_leaf': args.min_samples_leaf, 'n_estimators': 200,
-                                     'augment_benign': args.augment_benign, 'augment_command': args.augment_command},
+                                     'augment_benign': args.augment_benign, 'augment_command': args.augment_command,
+                                     'decision_policy': args.decision_policy},
                 'website_training': website_metadata,
                 'waf_development': waf_metadata,
                 'training_code_sha256': sha256(Path(__file__)),
-                'feature_code_sha256': sha256(Path(__file__).with_name('features.py'))}
+                'feature_code_sha256': sha256(Path(__file__).with_name('features.py')),
+                'decision_code_sha256': sha256(Path(__file__).with_name('decision_scores.py'))}
     manifest_path = args.output_dir / 'splits.json'
     manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
     bundle = {'model': clf, 'feature_columns': FEATURE_COLUMNS_V2, 'classes': clf.classes_.tolist(),
               'model_version': '3.0.0-header-features', 'dataset_sha256': manifest['dataset_sha256'],
-              'split_sha256': sha256(manifest_path), 'feature_code_sha256': manifest['feature_code_sha256']}
+              'split_sha256': sha256(manifest_path), 'feature_code_sha256': manifest['feature_code_sha256'],
+              'decision_policy': args.decision_policy, 'decision_code_sha256': manifest['decision_code_sha256']}
     joblib.dump(bundle, args.output_dir / 'candidate.pkl')
     print(json.dumps(manifest['counts'], indent=2))
     print('Candidate saved; validation and test were not used for fitting. No model was deployed.')

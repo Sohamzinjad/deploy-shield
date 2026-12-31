@@ -9,9 +9,42 @@ import pandas as pd
 from evaluate_external import api_like, request_key, target
 from train import sha256
 from normalize_attack_benchmark import parse_request
+from payload_overlap import payload_key, training_payload_keys
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_payload_overlap_ignores_case_and_known_encoding(self):
+        self.assertEqual(payload_key('SELECT%20VALUE'), payload_key('select value'))
+        rows = pd.DataFrame([{'url': '/?q=SELECT%20VALUE', 'body': '', 'headers': '{}'}])
+        self.assertIn(payload_key('select value'), training_payload_keys(rows))
+        self.assertIsNone(payload_key(''))
+
+    def test_development_selector_uses_only_valid_constraints(self):
+        code = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            val = root / 'val.json'
+            val.write_text(json.dumps({'selection_split': 'validation', 'model_sha256': 'model',
+                                       'dataset_sha256': 'data', 'split_sha256': 'split',
+                                       'selected': {'threshold': .75}, 'decision_policy': 'attack_mass'}))
+            common = {'model_sha256': 'model', 'training_dataset_sha256': 'data',
+                      'validation_sha256': sha256(val), 'comparison_model_sha256': 'baseline'}
+            reports = []
+            for i in range(2):
+                p = root / f'dev{i}.json'
+                p.write_text(json.dumps({**common, 'source_manifest_sha256': f'source{i}', 'development_sweep': [
+                    {'threshold': .75, 'benign_flagged': 11, 'baseline_benign_flagged': 10, 'malicious_flagged': 100},
+                    {'threshold': .80, 'benign_flagged': 9, 'baseline_benign_flagged': 10, 'malicious_flagged': 90},
+                    {'threshold': .85, 'benign_flagged': 8, 'baseline_benign_flagged': 10, 'malicious_flagged': 80},
+                ]}))
+                reports.append(p)
+            out = root / 'selection.json'
+            r = subprocess.run([sys.executable, str(code / 'select_development_threshold.py'), '--validation-report', str(val),
+                                '--development-report', str(reports[0]), '--development-report', str(reports[1]),
+                                '--out', str(out)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(out.read_text())['selected']['threshold'], .8)
+
     def test_attack_corpus_parser_preserves_body_and_drops_sensitive_headers(self):
         request = parse_request('POST /api?q=1 HTTP/1.1\r\nContent-Type: text/plain\r\nAuthorization: secret\r\n\r\nhello')
         self.assertEqual(request['url'], '/api?q=1')
@@ -72,7 +105,8 @@ class ExternalInputTests(unittest.TestCase):
                                        'headers': {}, 'body': None}) + '\n')
             candidate2 = root / 'candidate2'
             trained2 = run(root_code / 'ml-service/train.py', '--dataset', dataset, '--output-dir', candidate2,
-                           '--waf-development', waf, '--waf-repetitions', '1', '--augment-command', '2')
+                           '--waf-development', waf, '--waf-repetitions', '1', '--augment-command', '2',
+                           '--decision-policy', 'attack_mass')
             self.assertEqual(trained2.returncode, 0, trained2.stderr)
             validation2 = root / 'validation2.json'
             selected2 = run(root_code / 'ml-service/threshold_sweep.py', '--dataset', dataset, '--candidate-dir', candidate2,

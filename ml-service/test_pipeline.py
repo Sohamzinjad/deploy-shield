@@ -5,12 +5,29 @@ import subprocess
 import sys
 from pathlib import Path
 import pandas as pd
+import numpy as np
+from unittest.mock import patch
 from features import FEATURE_COLUMNS, FEATURE_COLUMNS_V2, extract_for_columns, model_feature_columns
+from decision_scores import decision_scores, model_policy
 from train import augment_benign_training, augment_command_training, load_dataset, sha256, split_groups, website_training_rows, waf_development_rows
 from data import gen_dataset
 
 
 class PipelineTests(unittest.TestCase):
+    def test_experimental_attack_mass_scoring_and_live_guard(self):
+        probs = np.array([[0.3, 0.36, 0.34], [0.8, 0.1, 0.1]])
+        labels, scores, eligible = decision_scores(probs, ['benign', 'cmdi', 'xss'], 'attack_mass')
+        self.assertEqual(labels.tolist(), ['cmdi', 'cmdi'])
+        self.assertEqual(scores.tolist(), [0.7, 0.2])
+        self.assertTrue(eligible.all())
+        with self.assertRaisesRegex(ValueError, 'different decision scorer'):
+            model_policy({'decision_policy': 'attack_mass'})
+        import main
+        with patch.object(main.os.path, 'exists', return_value=True), patch.object(main.joblib, 'load', return_value={
+            'feature_columns': FEATURE_COLUMNS, 'decision_policy': 'attack_mass'}):
+            main.load_model()
+            self.assertIsNone(main.loaded_model_bundle)
+
     def test_command_augmentation_is_train_only_and_reproducible(self):
         train = pd.DataFrame([{'method': 'GET', 'url': '/search', 'headers': '{}', 'body': '',
                                'label': 'benign', 'group_id': 'train-benign'}])

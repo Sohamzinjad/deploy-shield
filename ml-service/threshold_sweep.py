@@ -5,6 +5,7 @@ from pathlib import Path
 import joblib
 import numpy as np
 from train import features, load_dataset, sha256
+from decision_scores import decision_scores, model_policy
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -19,6 +20,8 @@ def main():
     if manifest.get('feature_code_sha256') != sha256(Path(__file__).with_name('features.py')):
         raise ValueError('Feature extractor changed since candidate was trained')
     bundle = joblib.load(args.candidate_dir / 'candidate.pkl')  # trusted files only
+    if manifest.get('decision_code_sha256') and (manifest['decision_code_sha256'] != sha256(Path(__file__).with_name('decision_scores.py')) or bundle.get('decision_code_sha256') != manifest['decision_code_sha256']):
+        raise ValueError('Decision scorer changed since candidate was trained')
     if sha256(args.dataset) != manifest['dataset_sha256'] or bundle.get('dataset_sha256') != manifest['dataset_sha256'] or bundle.get('split_sha256') != sha256(manifest_path):
         raise ValueError('Dataset, candidate and split manifest do not match')
     groups = manifest['groups']
@@ -31,12 +34,10 @@ def main():
         raise ValueError('Validation requires benign and attack groups')
     clf = bundle['model']
     probabilities = clf.predict_proba(features(df))
-    best = probabilities.argmax(axis=1)
-    labels = clf.classes_[best]
-    scores = np.round(probabilities[np.arange(len(best)), best], 4)
+    labels, scores, eligible = decision_scores(probabilities, clf.classes_, model_policy(bundle))
     rows = []
     for t in np.arange(.30, 1.001, .05):
-        flagged = (labels != 'benign') & (scores >= round(t, 2))
+        flagged = eligible & (scores >= round(t, 2))
         rows.append({'threshold': round(float(t), 2), 'fpr': float(flagged[y == 'benign'].mean()),
                      'attack_flag_rate': float(flagged[y != 'benign'].mean())})
     eligible = [r for r in rows if r['fpr'] <= args.max_fpr]
@@ -44,7 +45,8 @@ def main():
     chosen = max(eligible, key=lambda r: (r['attack_flag_rate'], -r['threshold']))
     report = {'dataset_sha256': manifest['dataset_sha256'], 'split_sha256': sha256(manifest_path),
               'model_sha256': sha256(args.candidate_dir / 'candidate.pkl'), 'selection_split': 'validation',
-              'max_fpr': args.max_fpr, 'validation_rows': len(df), 'selected': chosen, 'sweep': rows}
+              'max_fpr': args.max_fpr, 'validation_rows': len(df), 'decision_policy': bundle.get('decision_policy', 'argmax'),
+              'selected': chosen, 'sweep': rows}
     with args.out.open('x') as f: json.dump(report, f, indent=2)
     print(json.dumps(report, indent=2))
 

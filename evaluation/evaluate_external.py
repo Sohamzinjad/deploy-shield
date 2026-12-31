@@ -5,7 +5,7 @@ import json
 import sys
 from collections import Counter
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit, parse_qsl
 
 import joblib
 import numpy as np
@@ -14,7 +14,9 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'ml-service'))
 from features import extract_for_columns, model_feature_columns
+from decision_scores import decision_scores, model_policy
 from train import augment_benign_training, augment_command_training, load_dataset, sha256, website_training_rows, waf_development_rows
+from payload_overlap import payload_key, training_payload_keys
 
 
 def request_key(method, url, body):
@@ -47,6 +49,7 @@ def main():
     p.add_argument('--validation-report', type=Path, required=True)
     p.add_argument('--compare-candidate-dir', type=Path)
     p.add_argument('--compare-validation-report', type=Path)
+    p.add_argument('--development-sweep', action='store_true', help='Inspect thresholds on development data only; never use on a final holdout')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     source = json.loads((args.source_dir / 'manifest.json').read_text())
@@ -59,8 +62,10 @@ def main():
     val = json.loads(args.validation_report.read_text())
     if (sha256(args.dataset) != split['dataset_sha256'] or val['split_sha256'] != sha256(split_path)
         or val['dataset_sha256'] != split['dataset_sha256'] or val['model_sha256'] != sha256(model_path)
-        or val['selection_split'] != 'validation'):
+        or val['selection_split'] not in ('validation', 'development')):
         raise ValueError('Candidate, data, split and validation report must match')
+    if val['selection_split'] == 'development' and sha256(args.source_dir / 'manifest.json') in val.get('development_source_manifest_hashes', []):
+        raise ValueError('Development source cannot be reused as an independent test')
     if split.get('training_code_sha256') != sha256(ROOT / 'ml-service/train.py'):
         raise ValueError('Training code changed; cannot reconstruct training samples for overlap checks')
     bundle = joblib.load(model_path)  # Only use trusted candidate files.
@@ -98,6 +103,7 @@ def main():
             raise ValueError('WAF training reconstruction does not match candidate manifest')
         training = pd.concat([training, waf], ignore_index=True)
     train_keys = {request_key(r.method, r.url, r.body) for r in training.itertuples()}
+    training_values = None
     all_rows, rejected = [], Counter()
     for item in source['files']:
         file = args.source_dir / item['name']
@@ -125,8 +131,20 @@ def main():
                 if request_key(method, url, body) in train_keys:
                     rejected['exact_train_overlap'] += 1
                     continue
+                if 'payload_key' in record:
+                    values = [v for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True) if k == 'q']
+                    if len(values) != 1 or payload_key(values[0]) != record['payload_key']:
+                        raise ValueError('Invalid payload fingerprint')
+                    if training_values is None:
+                        training_values = training_payload_keys(training)
+                    if record['payload_key'] in training_values:
+                        rejected['payload_train_overlap'] += 1
+                        rejected['payload_train_overlap_' + label] += 1
+                        continue
                 all_rows.append({'source': file.name, 'kind': 'synthetic' if synthetic else 'recorded',
                                  'label': label, 'api_like': api_like(url, headers),
+                                 'category': record.get('category') if synthetic else None,
+                                 'payload_key': record.get('payload_key'),
                                  'features': extract_for_columns(method, url, headers, body, columns)})
             except (KeyError, TypeError, ValueError, AttributeError):
                 rejected['invalid'] += 1
@@ -134,11 +152,9 @@ def main():
     x = pd.DataFrame([r['features'] for r in all_rows])[columns]
     clf = bundle['model']
     probabilities = clf.predict_proba(x)
-    best = probabilities.argmax(axis=1)
-    classes = clf.classes_[best]
-    scores = np.round(probabilities[np.arange(len(best)), best], 4)
+    classes, scores, eligible = decision_scores(probabilities, clf.classes_, model_policy(bundle))
     threshold = float(val['selected']['threshold'])
-    flagged = (classes != 'benign') & (scores >= threshold)
+    flagged = eligible & (scores >= threshold)
     baseline_flagged = None
     baseline_model_sha256 = None
     if bool(args.compare_candidate_dir) != bool(args.compare_validation_report):
@@ -148,25 +164,29 @@ def main():
         compare_split_path = args.compare_candidate_dir / 'splits.json'
         compare_split = json.loads(compare_split_path.read_text())
         compare_val = json.loads(args.compare_validation_report.read_text())
+        compare_params = compare_split['model_parameters']
+        candidate_params = split['model_parameters']
+        same_training = ({k: v for k, v in compare_params.items() if k != 'decision_policy'} ==
+                         {k: v for k, v in candidate_params.items() if k != 'decision_policy'} and
+                         compare_split.get('waf_development') == split.get('waf_development'))
+        subset_training = ({k: v for k, v in compare_params.items() if k not in ('augment_command', 'decision_policy')} ==
+                           {k: v for k, v in candidate_params.items() if k not in ('augment_command', 'decision_policy')} and
+                           compare_params.get('augment_command', 0) == 0 and compare_split.get('waf_development') is None)
         if (compare_split['dataset_sha256'] != split['dataset_sha256'] or
             compare_split['groups'] != split['groups'] or compare_split['seed'] != split['seed'] or
-            {k: v for k, v in compare_split['model_parameters'].items() if k != 'augment_command'} !=
-                {k: v for k, v in split['model_parameters'].items() if k != 'augment_command'} or
-            compare_split['model_parameters'].get('augment_command', 0) != 0 or
+            not (same_training or subset_training) or
             compare_split.get('website_training') != split.get('website_training') or
-            compare_split.get('waf_development') is not None or
             compare_split.get('training_code_sha256') != split.get('training_code_sha256') or
             compare_val.get('model_sha256') != sha256(compare_path) or
             compare_val.get('split_sha256') != sha256(compare_split_path) or
             compare_val.get('dataset_sha256') != split['dataset_sha256'] or compare_val.get('selection_split') != 'validation'):
-            raise ValueError('Comparison candidate is not the matching no-WAF-training baseline')
+            raise ValueError('Comparison candidate training sources are not a verified subset of candidate training')
         baseline = joblib.load(compare_path)
         if model_feature_columns(baseline) != columns or baseline.get('split_sha256') != sha256(compare_split_path):
             raise ValueError('Comparison candidate feature schema or split mismatch')
         base_probs = baseline['model'].predict_proba(x)
-        base_best = base_probs.argmax(axis=1)
-        base_scores = np.round(base_probs[np.arange(len(base_best)), base_best], 4)
-        baseline_flagged = (baseline['model'].classes_[base_best] != 'benign') & (base_scores >= float(compare_val['selected']['threshold']))
+        _, base_scores, base_eligible = decision_scores(base_probs, baseline['model'].classes_, model_policy(baseline))
+        baseline_flagged = base_eligible & (base_scores >= float(compare_val['selected']['threshold']))
         baseline_model_sha256 = sha256(compare_path)
     groups = []
     selectors = [('all', lambda r: True), ('api_like', lambda r: r['api_like']),
@@ -179,24 +199,71 @@ def main():
                     n = int(flagged[ix].sum())
                     entry = {'dataset': kind, 'label': label, 'subset': name, 'flagged': n, 'total': len(ix), 'rate': n / len(ix)}
                     if baseline_flagged is not None:
+                        lost = baseline_flagged[ix] & ~flagged[ix]
                         entry.update({'baseline_flagged': int(baseline_flagged[ix].sum()),
                                       'newly_flagged': int((flagged[ix] & ~baseline_flagged[ix]).sum()),
-                                      'no_longer_flagged': int((~flagged[ix] & baseline_flagged[ix]).sum())})
+                                      'no_longer_flagged': int(lost.sum()),
+                                      'lost_signal_ineligible': int((lost & ~eligible[ix]).sum()),
+                                      'lost_below_threshold': int((lost & eligible[ix]).sum())})
+                    if any(all_rows[i]['payload_key'] for i in ix):
+                        first_by_key = {}
+                        for i in ix:
+                            key = all_rows[i]['payload_key']
+                            if key is not None and key not in first_by_key:
+                                first_by_key[key] = i
+                        unique_ix = list(first_by_key.values())
+                        entry.update({'unique_payloads': len(unique_ix), 'unique_payloads_flagged': int(flagged[unique_ix].sum())})
+                        if baseline_flagged is not None:
+                            entry['unique_payloads_baseline_flagged'] = int(baseline_flagged[unique_ix].sum())
                     groups.append(entry)
     by_site = []
     for name in sorted({r['source'] for r in all_rows if r['kind'] == 'recorded'}):
         ix = [i for i, r in enumerate(all_rows) if r['source'] == name]
         by_site.append({'source': name, 'total': len(ix), 'flagged': int(flagged[ix].sum())})
+    by_category = []
+    for name in sorted({str(r['category']) for r in all_rows if r['category'] is not None}):
+        ix = [i for i, r in enumerate(all_rows) if str(r['category']) == name]
+        entry = {'category': name, 'total': len(ix), 'flagged': int(flagged[ix].sum())}
+        if baseline_flagged is not None:
+            entry['baseline_flagged'] = int(baseline_flagged[ix].sum())
+            entry['newly_flagged'] = int((flagged[ix] & ~baseline_flagged[ix]).sum())
+        by_category.append(entry)
+    near_threshold = []
+    for label in ('benign', 'malicious'):
+        for predicted in sorted(set(classes) - {'benign'}):
+            ix = [i for i, r in enumerate(all_rows) if r['label'] == label and classes[i] == predicted
+                  and max(0, threshold - 0.05) <= scores[i] < threshold]
+            if ix:
+                entry = {'label': label, 'predicted_class': str(predicted), 'count': len(ix)}
+                if baseline_flagged is not None:
+                    entry['baseline_flagged'] = int(baseline_flagged[ix].sum())
+                near_threshold.append(entry)
     report = {'model_sha256': sha256(model_path), 'source_manifest_sha256': sha256(args.source_dir / 'manifest.json'),
               'training_dataset_sha256': sha256(args.dataset), 'validation_sha256': sha256(args.validation_report),
-              'threshold': threshold, 'comparison_model_sha256': baseline_model_sha256,
+              'threshold': threshold, 'decision_policy': model_policy(bundle), 'comparison_model_sha256': baseline_model_sha256,
               'comparison_threshold': float(compare_val['selected']['threshold']) if baseline_flagged is not None else None,
-              'groups': groups, 'recorded_by_site': by_site, 'excluded': dict(rejected),
+              'groups': groups, 'recorded_by_site': by_site, 'synthetic_by_category': by_category,
+              'near_threshold': near_threshold, 'excluded': dict(rejected),
               'limitations': ['Recorded benign labels are source claims, not individually verified.',
                               'API-like means path or content-type heuristic, not verified API behavior.',
                               'Synthetic corpus labels are source claims; parsing exclusions may be biased.',
                               'Exact request overlap check excludes method, target and body matches only; related variants may overlap.',
+                              'When supplied, exact normalized payload overlap is excluded; semantic variants may still overlap.',
+                              'Unique payload counts use case-folded decoded values and the first request per value; they are not semantic-family counts.',
                               'Direct feature scoring does not validate live gateway forwarding or production traffic.']}
+    if args.development_sweep:
+        if baseline_flagged is None:
+            raise ValueError('Development sweep requires a comparison model')
+        benign = np.array([r['label'] == 'benign' for r in all_rows])
+        malicious = ~benign
+        report['development_sweep'] = [
+            {'threshold': round(float(t), 2),
+             'benign_flagged': int((eligible & (scores >= round(float(t), 2)) & benign).sum()),
+             'malicious_flagged': int((eligible & (scores >= round(float(t), 2)) & malicious).sum()),
+             'baseline_benign_flagged': int((baseline_flagged & benign).sum()),
+             'baseline_malicious_flagged': int((baseline_flagged & malicious).sum())}
+            for t in np.arange(0.30, 1.001, 0.01)]
+        report['limitations'].append('Development sweep uses this source for threshold selection; it is no longer an independent test.')
     with args.out.open('x') as f: json.dump(report, f, indent=2)
     print(json.dumps(report, indent=2))
 

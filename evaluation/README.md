@@ -52,3 +52,5 @@ Observation mode logs would-block decisions and classifier failures without raw 
 For the separate website-capture and synthetic WAF-Bench workflow, including provenance, licenses, privacy precautions and limitations, see [website and API-like evaluation](../docs/website-api-evaluation.md).
 
 The subsequent paired website and independent synthetic attack comparison is documented in [independent attack evaluation](../docs/independent-attack-evaluation.md). It did not justify candidate promotion.
+
+The later offline decision-score investigation and fresh parameter/website comparison are in [probability-mass evaluation](../docs/probability-mass-evaluation.md). Its development-selected threshold must not be treated as a production operating point.
