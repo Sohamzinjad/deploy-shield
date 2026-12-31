@@ -20,6 +20,7 @@ WEBSITE_SETS = {
     'fresh-test-4': ('aa_ni', 'abt_al', 'airfrance_ni', 'alm', 'aloyoga', 'b2wdigital'),
     'fresh-test-5': ('basecamp_al', 'bk_ni', 'bloomnation_al', 'boatpartssuperstore_al', 'brooklinen_mu', 'cheapoair_al'),
     'fresh-test-6': ('bergdorfgoodman_az', 'bollandbranch_mu', 'cheapoair', 'chrono24_ni', 'coolblue_ni', 'bigcommerce_hl'),
+    'fresh-test-7': ('colourpop', 'coupang', 'coursera', 'crocs', 'dailymotion_al', 'daraz'),
 }
 WAF_REVISION = '674f8bdcfc2d177beaf323cb80d3d889baaff063'
 WAF_URL = f'https://huggingface.co/datasets/netgoat-ai/WAF-Bench/resolve/{WAF_REVISION}/test.jsonl'

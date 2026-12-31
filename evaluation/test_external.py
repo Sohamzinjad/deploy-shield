@@ -12,9 +12,22 @@ from normalize_attack_benchmark import parse_request
 from payload_overlap import payload_key, training_payload_keys
 from shadow_indicators import indicators
 from normalize_microdata import values as microdata_values
+from additional_indicators import indicators as extra_indicators
+from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_extra_indicators_respect_body_limits_and_content_type(self):
+        attack = '{"q":"{{12*34}}"}'
+        self.assertTrue(extra_indicators('/', {'content-type': 'application/json'}, attack)['template_arithmetic'])
+        self.assertFalse(any(extra_indicators('/', {'content-type': 'application/octet-stream'}, attack).values()))
+        self.assertFalse(any(extra_indicators('/', {'content-type': 'application/json', 'content-encoding': 'gzip'}, attack).values()))
+        self.assertFalse(any(extra_indicators('/', {'cookie': attack}, '').values()))
+        self.assertFalse(extra_indicators('/', {'content-type': 'text/plain'}, 'x' * 65536 + attack)['template_arithmetic'])
+        self.assertTrue(extra_indicators('/?x=%257b%257b12%252a34%257d%257d', {}, '')['template_arithmetic'])
+        self.assertTrue(extra_indicators('/', {'content-type': 'application/xml'}, '<!ENTITY x SYSTEM "file:x">')['entity_system'] is False)
+        self.assertTrue(extra_indicators('/', {'content-type': 'text/xml'}, '<!ENTITY x SYSTEM "file:x">')['entity_system'])
+
     def test_offline_indicators_are_bounded_and_decode_iteratively(self):
         self.assertTrue(indicators('/?path=%252e%252e%252f%252e%252e%252fetc')['traversal'])
         self.assertTrue(indicators('/?x=%250d%250aSet-Cookie%3Avalue')['split_header'])
@@ -26,6 +39,7 @@ class ExternalInputTests(unittest.TestCase):
         request = {'url': '/api?q=long+example', 'body': '{"input": "another value"}'}
         self.assertIn('long example', microdata_values(request))
         self.assertIn('another value', microdata_values(request))
+        self.assertEqual(microdata_values(request), wamm_values(request))
 
     def test_payload_overlap_ignores_case_and_known_encoding(self):
         self.assertEqual(payload_key('SELECT%20VALUE'), payload_key('select value'))
@@ -179,6 +193,19 @@ class ExternalInputTests(unittest.TestCase):
                                '--shadow-development-mode', '--development-sweep', '--out', root / 'shadow-sweep.json')
             self.assertNotEqual(shadow_sweep.returncode, 0)
             self.assertIn('does not include shadow indicators', shadow_sweep.stderr)
+            extra = root / 'extra.json'
+            tested = run(*base_args, '--rescue-development-mode', '--compare-with-rescue', '--shadow-indicators',
+                         '--shadow-development-mode', '--compare-with-shadow', '--extra-indicators',
+                         '--extra-development-mode', '--out', extra)
+            self.assertEqual(tested.returncode, 0, tested.stderr)
+            extra_result = json.loads(extra.read_text())
+            self.assertTrue(extra_result['compare_with_shadow'])
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in extra_result['groups']))
+            extra_reused = run(*base_args, '--rescue-development-mode', '--extra-indicators',
+                               '--extra-development-manifest', source / 'manifest.json',
+                               '--extra-development-manifest', second_manifest, '--out', root / 'extra-reused.json')
+            self.assertNotEqual(extra_reused.returncode, 0)
+            self.assertIn('Extra development source cannot be reused', extra_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
