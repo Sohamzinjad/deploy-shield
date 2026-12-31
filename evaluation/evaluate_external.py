@@ -49,6 +49,10 @@ def main():
     p.add_argument('--validation-report', type=Path, required=True)
     p.add_argument('--compare-candidate-dir', type=Path)
     p.add_argument('--compare-validation-report', type=Path)
+    p.add_argument('--rescue-candidate-dir', type=Path, help='Experimental training-subset model; offline scoring only')
+    p.add_argument('--rescue-threshold', type=float, help='Frozen additional attack score threshold')
+    p.add_argument('--rescue-development-manifest', type=Path, action='append', default=[], help='Sources used to choose rescue threshold')
+    p.add_argument('--rescue-development-mode', action='store_true', help='Mark source as development while choosing rescue threshold')
     p.add_argument('--development-sweep', action='store_true', help='Inspect thresholds on development data only; never use on a final holdout')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
@@ -142,8 +146,9 @@ def main():
                         rejected['payload_train_overlap'] += 1
                         rejected['payload_train_overlap_' + label] += 1
                         continue
-                all_rows.append({'source': file.name, 'kind': 'synthetic' if synthetic else 'recorded',
-                                 'label': label, 'api_like': api_like(url, headers),
+                kind = 'api_dataset' if synthetic and source.get('dataset_kind') == 'api_dataset' else ('synthetic' if synthetic else 'recorded')
+                all_rows.append({'source': file.name, 'kind': kind,
+                                 'label': label, 'api_like': kind == 'api_dataset' or api_like(url, headers),
                                  'category': record.get('category') if synthetic else None,
                                  'payload_key': record.get('payload_key'),
                                  'features': extract_for_columns(method, url, headers, body, columns)})
@@ -156,6 +161,35 @@ def main():
     classes, scores, eligible = decision_scores(probabilities, clf.classes_, model_policy(bundle))
     threshold = float(val['selected']['threshold'])
     flagged = eligible & (scores >= threshold)
+    rescue_model_sha256 = None
+    if bool(args.rescue_candidate_dir) != (args.rescue_threshold is not None):
+        raise ValueError('Rescue candidate and threshold must be supplied together')
+    if args.rescue_candidate_dir:
+        if args.development_sweep or not 0 <= args.rescue_threshold <= 1:
+            raise ValueError('Rescue threshold must be in [0,1] and cannot use the primary threshold sweep')
+        development_hashes = [sha256(path) for path in args.rescue_development_manifest]
+        if not args.rescue_development_mode and len(set(development_hashes)) < 2:
+            raise ValueError('Final rescue scoring requires at least two development manifests')
+        if sha256(args.source_dir / 'manifest.json') in development_hashes:
+            raise ValueError('Rescue development source cannot be reused as an independent test')
+        rescue_path = args.rescue_candidate_dir / 'candidate.pkl'
+        rescue_split_path = args.rescue_candidate_dir / 'splits.json'
+        rescue_split = json.loads(rescue_split_path.read_text())
+        rp, cp = rescue_split['model_parameters'], split['model_parameters']
+        if (rescue_split['dataset_sha256'] != split['dataset_sha256'] or
+            rescue_split['groups'] != split['groups'] or rescue_split['seed'] != split['seed'] or
+            {k: v for k, v in rp.items() if k != 'augment_address'} !=
+            {k: v for k, v in cp.items() if k != 'augment_address'} or
+            rp.get('augment_address', 0) != 0 or
+            any(rescue_split.get(k) != split.get(k) for k in ('training_code_sha256', 'website_training', 'waf_development'))):
+            raise ValueError('Rescue training must be the verified address-free subset')
+        rescue = joblib.load(rescue_path)
+        if rescue.get('split_sha256') != sha256(rescue_split_path) or model_feature_columns(rescue) != columns:
+            raise ValueError('Rescue candidate feature schema or split mismatch')
+        rescue_probs = rescue['model'].predict_proba(x)
+        _, rescue_scores, rescue_eligible = decision_scores(rescue_probs, rescue['model'].classes_, model_policy(rescue))
+        flagged |= rescue_eligible & (rescue_scores >= args.rescue_threshold)
+        rescue_model_sha256 = sha256(rescue_path)
     baseline_flagged = None
     baseline_model_sha256 = None
     if bool(args.compare_candidate_dir) != bool(args.compare_validation_report):
@@ -199,7 +233,7 @@ def main():
     groups = []
     selectors = [('all', lambda r: True), ('api_like', lambda r: r['api_like']),
                  ('other', lambda r: not r['api_like'])]
-    for kind in ('recorded', 'synthetic'):
+    for kind in ('recorded', 'synthetic', 'api_dataset'):
         for label in ('benign', 'malicious'):
             for name, selector in selectors:
                 ix = [i for i, r in enumerate(all_rows) if r['kind'] == kind and r['label'] == label and selector(r)]
@@ -240,7 +274,7 @@ def main():
     for label in ('benign', 'malicious'):
         for predicted in sorted(set(classes) - {'benign'}):
             ix = [i for i, r in enumerate(all_rows) if r['label'] == label and classes[i] == predicted
-                  and max(0, threshold - 0.05) <= scores[i] < threshold]
+                  and not flagged[i] and max(0, threshold - 0.05) <= scores[i] < threshold]
             if ix:
                 entry = {'label': label, 'predicted_class': str(predicted), 'count': len(ix)}
                 if baseline_flagged is not None:
@@ -249,6 +283,9 @@ def main():
     report = {'model_sha256': sha256(model_path), 'source_manifest_sha256': sha256(args.source_dir / 'manifest.json'),
               'training_dataset_sha256': sha256(args.dataset), 'validation_sha256': sha256(args.validation_report),
               'threshold': threshold, 'decision_policy': model_policy(bundle), 'comparison_model_sha256': baseline_model_sha256,
+              'rescue_model_sha256': rescue_model_sha256, 'rescue_threshold': args.rescue_threshold,
+              'rescue_development_mode': args.rescue_development_mode,
+              'rescue_development_manifest_hashes': [sha256(p) for p in args.rescue_development_manifest],
               'comparison_threshold': float(compare_val['selected']['threshold']) if baseline_flagged is not None else None,
               'groups': groups, 'recorded_by_site': by_site, 'synthetic_by_category': by_category,
               'near_threshold': near_threshold, 'excluded': dict(rejected),

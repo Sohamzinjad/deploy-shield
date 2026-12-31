@@ -1,0 +1,34 @@
+# Paired rescue experiment: retain observation mode
+
+## Decision
+
+The offline two-model experiment is not ready to deploy. It recovers one of the 11 previously lost GoTestWAF cases without new benign flags on the examined samples, but still misses ten of those cases and detects only 378 of 2,243 source-labeled API attacks in the fresh API sample. The prior address-augmented model itself had already failed its original no-attack-loss promotion condition. Both models are experimental and the live service rejects their attack-mass policy. The gateway and Compose configuration retain observation mode as their default; no running deployment was inspected or changed.
+
+## Why the 11 cases were lost
+
+The 11 cases comprise four CRLF, one LDAP injection, one mail injection, one path traversal, one shell injection, two server-side template injection, and one XML injection request. The address-augmented model's attack scores fell below 0.82, while the address-free model scored them at least 0.79. Some requests had many encoded characters or punctuation, and the simple model relies on aggregate features such as request length, encoding counts and entropy. The categories share feature shapes with benign values, but score changes alone cannot establish the cause of each tree decision.
+
+This GoTestWAF sample was inspected and is development data. The experiment keeps the address-augmented model's 0.82 decisions and additionally flags a request if the address-free model scores at least 0.95. This logical OR cannot remove a detection from the 0.82 model on the same request, but it can add false positives. It does not guarantee preservation of the older address-free model's 0.79 detections. The 0.95 threshold was chosen using the exposed GoTestWAF cases and a previously examined website sample, not an independent validation result. On those development sources it recovered the mail-injection case (18/50 attacks versus 17/50) and added zero benign flags among 47 synthetic benign cases and 6,829 website requests. Ten of the 11 original losses remained.
+
+## Fresh source results
+
+The models and both thresholds were fixed before fetching these sources. Counts compare the two-model OR with the address-augmented model alone at 0.82:
+
+* Six previously unused files from the [open-appsec legitimate browsing dataset](https://github.com/openappsec/waf-comparison-project): after excluding 143 exact training-request matches, both flagged 7 of 6,373 provider-labeled benign requests. Neither flagged any of 1,207 API-like requests, where API-like is a path/content-type heuristic, not verified API ground truth. No new benign requests were flagged.
+* The labeled `dataset_1_train` archive from the [Ariel/Cisco API security challenge](https://github.com/ArielCyber/Cisco_Ariel_Uni_API_security_challenge), pinned revision `9494785a35dfa447bedddd80c0bb3fff3f0f464a`: after 120 exact training-request exclusions, both flagged 0 of 1,919 source-labeled benign requests and 378 of 2,243 source-labeled malicious requests. The OR gained and lost zero attack detections on this sample. This source's training designation refers to the challenge, not DeployShield training. It describes randomized API traffic; the records are not verified production requests. The source labels and attack categories have not been independently reviewed.
+
+Against the older address-free model at its 0.79 cutoff, the OR also flagged the same API rows and fewer website benign rows (7 versus 24, with no newly flagged rows). This particular sample does not negate the ten known losses on the GoTestWAF development cases.
+
+API results are particularly limited: only the same allowed request headers used by DeployShield are inspected, so sensitive headers such as Cookie are omitted, as are responses. Both models flagged zero of 566 labeled cookie-injection, zero of 270 traversal, zero of 256 Log4j, and zero of 297 log-forging rows after exclusions. Failure on these categories is not proof of request-level detection quality when the relevant signal may have been removed. Counts are rows, not independent attack families: the original 4,282 source rows contained only 2,487 distinct method/URL/body keys, including six keys with conflicting source labels. Exact overlap checking ignores headers and cannot identify related payload families. The website capture files may also share third-party traffic and near duplicates. No repository license was identified for the API dataset; the data remain private and must not be redistributed without permission.
+
+The fresh sources are now development evidence for subsequent tuning. Neither this test nor the development test establishes an absence of future false positives. More independently labeled API traffic, header-aware privacy-preserving review, representative website traffic, and attack-family-separated holdouts are needed before any production decision.
+
+## Reproduction and safeguards
+
+The evaluator supports an offline-only `--rescue-candidate-dir` and `--rescue-threshold`. It verifies that the rescue model has matching training provenance and is the address-free training subset. Final scoring requires at least two `--rescue-development-manifest` arguments and refuses an input manifest among them; callers must provide all sources actually used for tuning. `--rescue-development-mode` marks development experiments. It is not a serving change. Raw datasets, models, and aggregate reports remain Git-ignored under `evaluation/private/`.
+
+Train the two address-experiment bundles as described in `docs/address-false-positive-experiment.md`. Freeze the 0.82 base report and 0.95 rescue cutoff before fetching data. Fetch the website data using `evaluation/fetch_external.py --website-set fresh-test-4`. For API data, check out the pinned revision of the Ariel/Cisco repository and run `evaluation/normalize_ariel_api.py --repo <checkout> --out-dir <new-private-directory>`; this uses `bsdtar` to read one checksum-verified archive and retains only allowed request fields. Run `evaluation/evaluate_external.py` with the base candidate as both candidate and comparison, the address-free candidate as rescue, and the GoTestWAF and prior website manifests as rescue-development manifests. All scoring is local; no requests are sent to the source sites.
+
+## Next-session prompt
+
+> Continue from `docs/paired-rescue-experiment.md`. Keep observation mode and do not deploy experimental models. Investigate the remaining ten original losses and the low API attack detection, including whether signals occur in headers excluded by the gateway. Design privacy-preserving features and obtain representative, independently reviewed benign and attack data. Freeze candidate decisions before examining new holdouts; report paired gains, lost detections, newly flagged benign requests, and family-level overlap limitations. Run the relevant tests, document unmet criteria, commit, and push if authorized.

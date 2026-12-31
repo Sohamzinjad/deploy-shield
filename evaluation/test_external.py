@@ -120,6 +120,35 @@ class ExternalInputTests(unittest.TestCase):
                            '--compare-candidate-dir', candidate, '--compare-validation-report', validation, '--out', report2)
             self.assertEqual(compared.returncode, 0, compared.stderr)
             self.assertEqual(json.loads(report2.read_text())['excluded']['training_source_file'], 1)
+            candidate3 = root / 'candidate3'
+            trained3 = run(root_code / 'ml-service/train.py', '--dataset', dataset, '--output-dir', candidate3,
+                           '--waf-development', waf, '--waf-repetitions', '1', '--augment-command', '2',
+                           '--augment-address', '4', '--decision-policy', 'attack_mass')
+            self.assertEqual(trained3.returncode, 0, trained3.stderr)
+            validation3 = root / 'validation3.json'
+            selected3 = run(root_code / 'ml-service/threshold_sweep.py', '--dataset', dataset, '--candidate-dir', candidate3,
+                            '--max-fpr', '1', '--out', validation3)
+            self.assertEqual(selected3.returncode, 0, selected3.stderr)
+            base_args = [root_code / 'evaluation/evaluate_external.py', '--source-dir', source, '--dataset', dataset,
+                         '--candidate-dir', candidate3, '--validation-report', validation3, '--waf-development', waf,
+                         '--compare-candidate-dir', candidate3, '--compare-validation-report', validation3,
+                         '--rescue-candidate-dir', candidate2, '--rescue-threshold', '0']
+            denied = run(*base_args, '--out', root / 'denied.json')
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn('at least two development manifests', denied.stderr)
+            second_manifest = root / 'other-manifest.json'
+            second_manifest.write_text('{}')
+            reused = run(*base_args, '--rescue-development-manifest', source / 'manifest.json',
+                         '--rescue-development-manifest', second_manifest, '--out', root / 'reused.json')
+            self.assertNotEqual(reused.returncode, 0)
+            self.assertIn('cannot be reused', reused.stderr)
+            report3 = root / 'result3.json'
+            rescued = run(*base_args, '--rescue-development-mode', '--out', report3)
+            self.assertEqual(rescued.returncode, 0, rescued.stderr)
+            result3 = json.loads(report3.read_text())
+            self.assertTrue(result3['rescue_development_mode'])
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in result3['groups']))
+            self.assertEqual(result3['rescue_model_sha256'], sha256(candidate2 / 'candidate.pkl'))
 
 
 if __name__ == '__main__': unittest.main()
