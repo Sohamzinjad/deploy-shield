@@ -48,3 +48,7 @@ npm test
 ```
 
 Observation mode logs would-block decisions and classifier failures without raw request paths or bodies. Alerts are log events; configure an external log monitor to notify operators. The gateway continues on failure or timeout in observation mode, but returns 503 in enforce mode. The deployment remains a demo and must not host unknown users until build and runtime isolation are redesigned.
+
+For the separate website-capture and synthetic WAF-Bench workflow, including provenance, licenses, privacy precautions and limitations, see [website and API-like evaluation](../docs/website-api-evaluation.md).
+
+The subsequent paired website and independent synthetic attack comparison is documented in [independent attack evaluation](../docs/independent-attack-evaluation.md). It did not justify candidate promotion.

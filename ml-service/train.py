@@ -4,6 +4,7 @@ import hashlib
 import json
 import random
 from pathlib import Path
+from urllib.parse import quote, urlencode, urlsplit
 import joblib
 import pandas as pd
 import sklearn
@@ -11,6 +12,24 @@ from sklearn.ensemble import RandomForestClassifier
 from features import FEATURE_COLUMNS_V2, extract_for_columns
 
 REQUIRED = ['method', 'url', 'headers', 'body', 'label', 'group_id']
+BENIGN_TECHNICAL_TEXT = (
+    'documentation about document.cookie in browser security',
+    'document.cookie examples for developers',
+    'SQL reference for union select queries',
+    'explanation of drop table statements in a database course',
+    'learning about powershell invoke-expression commands',
+    'how to use invoke-webrequest in a tutorial',
+    'what are xss script tags in security training',
+    'bash curl command documentation and examples',
+)
+COMMAND_BODY_EXAMPLES = (
+    'Invoke-WebRequest -Uri https://docs.example.net/help',
+    'Invoke-WebRequest -Method Get -Uri https://assets.example.net/readme.txt',
+    'Invoke-Expression -Command Get-Date',
+    'powershell.exe -NoProfile -Command Get-Service',
+    'powershell -Command Get-Location',
+    'Invoke-Expression -Command Get-Process',
+)
 
 def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -49,23 +68,176 @@ def features(df):
     return pd.DataFrame([extract_for_columns(r.method, r.url, r.headers, r.body, FEATURE_COLUMNS_V2)
                          for r in df.itertuples()])[FEATURE_COLUMNS_V2]
 
+def augment_benign_training(train_df, count, seed):
+    """Build labeled synthetic examples from train rows only, after splitting."""
+    if count == 0:
+        return train_df
+    benign = train_df[train_df['label'] == 'benign']
+    if benign.empty:
+        raise ValueError('Training split has no benign examples')
+    rng = random.Random(seed)
+    examples = []
+    for _ in range(count):
+        row = benign.iloc[rng.randrange(len(benign))].copy()
+        term = quote(rng.choice(BENIGN_TECHNICAL_TEXT), safe='')
+        row['url'] += ('&' if '?' in row['url'] else '?') + 'search=' + term
+        examples.append(row)
+    return pd.concat([train_df, pd.DataFrame(examples)], ignore_index=True)
+
+def augment_command_training(train_df, count, seed):
+    """Add synthetic command-body examples only after provenance splitting."""
+    if count == 0:
+        return train_df
+    benign = train_df[train_df['label'] == 'benign']
+    if benign.empty:
+        raise ValueError('Training split has no benign base examples')
+    rng = random.Random(seed + 1)
+    examples = []
+    for _ in range(count):
+        row = benign.iloc[rng.randrange(len(benign))].copy()
+        command = rng.choice(COMMAND_BODY_EXAMPLES)
+        row['method'] = 'POST'
+        row['body'] = urlencode({rng.choice(('q', 'value', 'input', 'command')): command})
+        row['headers'] = json.dumps({'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'training-client'})
+        row['label'] = 'cmdi'
+        row['group_id'] = 'synthetic-command-training:' + hashlib.sha256(command.encode()).hexdigest()
+        examples.append(row)
+    return pd.concat([train_df, pd.DataFrame(examples)], ignore_index=True)
+
+def website_training_rows(source_dir, per_site, seed):
+    """Sample fixed development capture files; return allowlisted fields only."""
+    source_dir = Path(source_dir)
+    manifest_path = source_dir / 'manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    if manifest.get('website_set') != 'development':
+        raise ValueError('Only the designated development website set may be used for training')
+    rng = random.Random(seed)
+    rows, files = [], []
+    for item in sorted(manifest['files'], key=lambda entry: entry['name']):
+        name = item['name']
+        if Path(name).name != name or not name.endswith('.json'):
+            raise ValueError('Unexpected website training file')
+        file = source_dir / name
+        if sha256(file) != item['sha256']:
+            raise ValueError('Website training file checksum mismatch')
+        records = json.loads(file.read_text())
+        indices = rng.sample(range(len(records)), min(per_site, len(records)))
+        count = 0
+        for index in indices:
+            r = records[index]
+            try:
+                method, raw_url, body, headers = r['method'].upper(), r['url'], r['data'], r['headers']
+                if not isinstance(body, str) or not isinstance(headers, dict):
+                    raise ValueError('Invalid request')
+                parsed = urlsplit(raw_url)
+                if parsed.scheme:
+                    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+                        raise ValueError('Invalid absolute URL')
+                elif not raw_url.startswith('/') or parsed.netloc:
+                    raise ValueError('Invalid request target')
+                url = (parsed.path or '/') + ('?' + parsed.query if parsed.query else '')
+                selected = {str(k).lower(): v for k, v in headers.items()
+                            if str(k).lower() in ('user-agent', 'content-type', 'accept', 'content-encoding') and isinstance(v, str)}
+                rows.append({'method': method, 'url': url, 'body': body, 'headers': json.dumps(selected),
+                             'label': 'benign', 'group_id': 'website:' + name})
+                count += 1
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+        files.append({'name': name, 'sha256': item['sha256'], 'selected': count})
+    if not rows:
+        raise ValueError('No valid website training requests')
+    return pd.DataFrame(rows), {'source_manifest_sha256': sha256(manifest_path), 'per_site': per_site, 'files': files,
+                                'note': 'Recorded browsing requests are source-labeled benign, not independently verified'}
+
+def waf_development_rows(path, repetitions):
+    """Use a reviewed public WAF set as development training, never as a test."""
+    categories = {'sqli': 'sqli', 'xss': 'xss', 'cmd_injection': 'cmdi',
+                  'path_traversal': 'web_attack', 'lfi': 'web_attack', 'rfi': 'web_attack',
+                  'ssrf': 'web_attack', 'xxe': 'web_attack', 'ssti': 'web_attack',
+                  'jndi': 'web_attack', 'nosqli': 'web_attack', 'crlf': 'web_attack'}
+    rows = []
+    for line in Path(path).read_text().splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if record['label'] not in ('benign', 'malicious'):
+            raise ValueError('Unexpected WAF development label')
+        label = 'benign' if record['label'] == 'benign' else categories.get(record['category'])
+        if label is None:
+            continue
+        query = urlencode(record['query'], doseq=True)
+        url = record['path'] + ('?' + query if query else '')
+        headers = {str(k).lower(): v for k, v in record['headers'].items()
+                   if str(k).lower() in ('user-agent', 'content-type', 'accept', 'content-encoding') and isinstance(v, str)}
+        row = {'method': record['method'].upper(), 'url': url, 'body': record['body'] or '',
+               'headers': json.dumps(headers), 'label': label, 'group_id': 'waf-development:' + record['id']}
+        rows.extend([row.copy() for _ in range(repetitions)])
+    if not rows:
+        raise ValueError('No usable WAF development rows')
+    return pd.DataFrame(rows)
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--dataset', type=Path, required=True)
     p.add_argument('--output-dir', type=Path, required=True, help='New empty directory for candidate and manifest')
     p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--class-weight', choices=('balanced', 'none'), default='balanced')
+    p.add_argument('--min-samples-leaf', type=int, default=2)
+    p.add_argument('--augment-benign', type=int, default=0, help='Synthetic technical-text examples added to training only')
+    p.add_argument('--augment-command', type=int, default=0, help='Synthetic command-body examples added to training only')
+    p.add_argument('--website-training-dir', type=Path, help='Private designated website development set')
+    p.add_argument('--website-per-site', type=int, default=1000)
+    p.add_argument('--waf-development', type=Path, help='Previously inspected WAF-Bench data used for training only')
+    p.add_argument('--waf-repetitions', type=int, default=20)
     args = p.parse_args()
+    if args.min_samples_leaf < 1:
+        p.error('--min-samples-leaf must be positive')
+    if not 0 <= args.augment_benign <= 100000:
+        p.error('--augment-benign must be between 0 and 100000')
+    if not 0 <= args.augment_command <= 100000:
+        p.error('--augment-command must be between 0 and 100000')
+    if not 1 <= args.website_per_site <= 10000:
+        p.error('--website-per-site must be between 1 and 10000')
+    if not 1 <= args.waf_repetitions <= 100:
+        p.error('--waf-repetitions must be between 1 and 100')
     df = load_dataset(args.dataset)
     groups = split_groups(df, args.seed)
     mask = df['group_id'].isin(groups['train'])
-    clf = RandomForestClassifier(n_estimators=200, min_samples_leaf=2, random_state=args.seed,
-                                 class_weight='balanced', n_jobs=-1)
-    clf.fit(features(df[mask]), df.loc[mask, 'label'])
+    reserved = set(map(tuple, df.loc[~mask, ['method', 'url', 'body']].itertuples(index=False, name=None)))
+    clf = RandomForestClassifier(n_estimators=200, min_samples_leaf=args.min_samples_leaf, random_state=args.seed,
+                                 class_weight=None if args.class_weight == 'none' else args.class_weight, n_jobs=-1)
+    fit_data = augment_benign_training(df[mask], args.augment_benign, args.seed)
+    fit_data = augment_command_training(fit_data, args.augment_command, args.seed)
+    augmented = fit_data.iloc[int(mask.sum()):]
+    if any(row in reserved for row in augmented[['method', 'url', 'body']].itertuples(index=False, name=None)):
+        raise ValueError('Synthetic augmentation overlaps reserved validation or test requests')
+    website_metadata = None
+    if args.website_training_dir:
+        website_rows, website_metadata = website_training_rows(args.website_training_dir, args.website_per_site, args.seed)
+        if any(row in reserved for row in website_rows[['method', 'url', 'body']].itertuples(index=False, name=None)):
+            raise ValueError('Website training data overlaps reserved synthetic validation or test requests')
+        fit_data = pd.concat([fit_data, website_rows], ignore_index=True)
+    waf_metadata = None
+    if args.waf_development:
+        waf_rows = waf_development_rows(args.waf_development, args.waf_repetitions)
+        keep = [key not in reserved for key in waf_rows[['method', 'url', 'body']].itertuples(index=False, name=None)]
+        excluded = len(waf_rows) - sum(keep)
+        waf_rows = waf_rows.loc[keep]
+        waf_metadata = {'sha256': sha256(args.waf_development), 'repetitions': args.waf_repetitions,
+                        'fit_rows': len(waf_rows), 'excluded_reserved_rows': excluded,
+                        'note': 'Previously inspected WAF-Bench examples are training/development, not test'}
+        fit_data = pd.concat([fit_data, waf_rows], ignore_index=True)
+    clf.fit(features(fit_data), fit_data['label'])
     args.output_dir.mkdir(parents=True, exist_ok=False)
     manifest = {'dataset_sha256': sha256(args.dataset), 'seed': args.seed, 'groups': groups,
                 'counts': {s: int(df['group_id'].isin(g).sum()) for s, g in groups.items()},
                 'grouping': 'provided provenance group_id; no guarantee of semantic similarity',
                 'sklearn_version': sklearn.__version__, 'feature_columns': FEATURE_COLUMNS_V2,
+                'model_parameters': {'class_weight': args.class_weight, 'min_samples_leaf': args.min_samples_leaf, 'n_estimators': 200,
+                                     'augment_benign': args.augment_benign, 'augment_command': args.augment_command},
+                'website_training': website_metadata,
+                'waf_development': waf_metadata,
+                'training_code_sha256': sha256(Path(__file__)),
                 'feature_code_sha256': sha256(Path(__file__).with_name('features.py'))}
     manifest_path = args.output_dir / 'splits.json'
     manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')

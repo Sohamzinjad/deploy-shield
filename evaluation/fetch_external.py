@@ -1,0 +1,61 @@
+"""Fetch pinned external evaluation-only website and synthetic WAF data."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import requests
+from remotezip import RemoteZip
+
+ZIP_URL = 'https://downloads.openappsec.io/waf-comparison-project/legitimate.zip'
+ZIP_ETAG = '7f7b53e6e8d780e4d390c8070bffce88-71'
+WEBSITE_SETS = {
+    'initial-test': ('apple', 'amazon', 'bbcnews', 'canva', 'booking', 'atlassian_ni'),
+    'development': ('allrecipes', 'adidas', 'agoda', 'airbnb'),
+    'final-test': ('asos', 'alibaba_hl', 'amazonfresh', 'beautylish', 'aliexpress_hl', 'americanas'),
+    'fresh-test': ('all_jobs', 'aolsearch', 'bloomberg', 'burgeranch', 'carrefour', 'carolina_lemke'),
+}
+WAF_REVISION = '674f8bdcfc2d177beaf323cb80d3d889baaff063'
+WAF_URL = f'https://huggingface.co/datasets/netgoat-ai/WAF-Bench/resolve/{WAF_REVISION}/test.jsonl'
+
+
+def save_private(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(data)
+    return {'name': path.name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--out-dir', type=Path, required=True)
+    p.add_argument('--website-set', choices=WEBSITE_SETS, default='initial-test')
+    args = p.parse_args()
+    args.out_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    head = requests.head(ZIP_URL, timeout=30)
+    head.raise_for_status()
+    if head.headers.get('ETag', '').strip('"') != ZIP_ETAG:
+        raise ValueError('Website archive changed; review provenance before evaluating')
+    files = []
+    with RemoteZip(ZIP_URL, timeout=60) as archive:
+        for site in WEBSITE_SETS[args.website_set]:
+            member = f'Legitimate/browsing_2024_{site}.json'
+            info = archive.getinfo(member)
+            if info.file_size > 25_000_000:
+                raise ValueError(f'Unexpectedly large archive member: {site}')
+            files.append(save_private(args.out_dir / f'{site}.json', archive.read(member)))
+    if args.website_set == 'initial-test':
+        waf = requests.get(WAF_URL, timeout=30)
+        waf.raise_for_status()
+        files.append(save_private(args.out_dir / 'waf-bench.jsonl', waf.content))
+    manifest = {'website_source': ZIP_URL, 'website_etag': ZIP_ETAG,
+                'website_set': args.website_set,
+                'website_license': 'Apache-2.0, as stated by source repository',
+                'waf_source': WAF_URL, 'waf_revision': WAF_REVISION,
+                'waf_license': 'CC-BY-4.0, as stated by dataset card', 'files': files}
+    save_private(args.out_dir / 'manifest.json', (json.dumps(manifest, indent=2) + '\n').encode())
+    print(json.dumps(manifest, indent=2))
+
+
+if __name__ == '__main__': main()

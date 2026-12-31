@@ -6,11 +6,59 @@ import sys
 from pathlib import Path
 import pandas as pd
 from features import FEATURE_COLUMNS, FEATURE_COLUMNS_V2, extract_for_columns, model_feature_columns
-from train import load_dataset, split_groups
+from train import augment_benign_training, augment_command_training, load_dataset, sha256, split_groups, website_training_rows, waf_development_rows
 from data import gen_dataset
 
 
 class PipelineTests(unittest.TestCase):
+    def test_command_augmentation_is_train_only_and_reproducible(self):
+        train = pd.DataFrame([{'method': 'GET', 'url': '/search', 'headers': '{}', 'body': '',
+                               'label': 'benign', 'group_id': 'train-benign'}])
+        out = augment_command_training(train, 5, 42)
+        self.assertEqual(len(train), 1)
+        self.assertEqual(len(out), 6)
+        self.assertTrue(all(value == 'cmdi' for value in out.label.iloc[1:]))
+        self.assertEqual(out.to_dict('records'), augment_command_training(train, 5, 42).to_dict('records'))
+
+    def test_waf_development_maps_categories_and_strips_credentials(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'waf.jsonl'
+            records = [
+                {'id': 'one', 'label': 'malicious', 'category': 'ssrf', 'method': 'GET', 'path': '/fetch',
+                 'query': {'url': 'https://example.invalid'}, 'body': None, 'headers': {'Authorization': 'secret'}},
+                {'id': 'two', 'label': 'malicious', 'category': 'scanner', 'method': 'GET', 'path': '/',
+                 'query': {}, 'body': None, 'headers': {}},
+            ]
+            path.write_text(''.join(json.dumps(row) + '\n' for row in records))
+            data = waf_development_rows(path, 2)
+            self.assertEqual(len(data), 2)
+            self.assertEqual(set(data.label), {'web_attack'})
+            self.assertEqual(json.loads(data.iloc[0].headers), {})
+
+    def test_augmentation_uses_only_training_rows(self):
+        train = pd.DataFrame([{'method': 'GET', 'url': '/search', 'headers': '{}', 'body': '',
+                               'label': 'benign', 'group_id': 'train-benign'}])
+        out = augment_benign_training(train, 5, 42)
+        self.assertEqual(len(out), 6)
+        self.assertEqual(set(out.group_id), {'train-benign'})
+        self.assertEqual(len(train), 1)
+        self.assertTrue(all('search=' in value for value in out.url.iloc[1:]))
+
+    def test_website_training_removes_sensitive_headers_and_checks_hash(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / 'site.json'
+            source.write_text(json.dumps([{'method': 'GET', 'url': '/api/items?q=1', 'data': '',
+                                            'headers': {'User-Agent': 'client', 'Authorization': 'secret', 'Cookie': 'secret'}}]))
+            manifest = {'website_set': 'development', 'files': [{'name': 'site.json', 'sha256': sha256(source)}]}
+            (root / 'manifest.json').write_text(json.dumps(manifest))
+            rows, meta = website_training_rows(root, 10, 42)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(json.loads(rows.iloc[0].headers), {'user-agent': 'client'})
+            self.assertEqual(meta['files'][0]['selected'], 1)
+            source.write_text('[]')
+            with self.assertRaisesRegex(ValueError, 'checksum'): website_training_rows(root, 10, 42)
+
     def test_end_to_end_splits_validation_and_test(self):
         directory = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as temp:

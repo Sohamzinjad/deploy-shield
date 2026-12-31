@@ -1,0 +1,91 @@
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import pandas as pd
+from evaluate_external import api_like, request_key, target
+from train import sha256
+from normalize_attack_benchmark import parse_request
+
+
+class ExternalInputTests(unittest.TestCase):
+    def test_attack_corpus_parser_preserves_body_and_drops_sensitive_headers(self):
+        request = parse_request('POST /api?q=1 HTTP/1.1\r\nContent-Type: text/plain\r\nAuthorization: secret\r\n\r\nhello')
+        self.assertEqual(request['url'], '/api?q=1')
+        self.assertEqual(request['body'], 'hello')
+        self.assertEqual(request['headers'], {'content-type': 'text/plain'})
+        with self.assertRaises(ValueError): parse_request('not an HTTP request')
+
+    def test_absolute_and_relative_request_targets(self):
+        self.assertEqual(target('https://example.invalid/api/items?q=1'), '/api/items?q=1')
+        self.assertEqual(target('/search?q=a'), '/search?q=a')
+        with self.assertRaises(ValueError): target('ftp://example.invalid/file')
+
+    def test_overlap_key_and_api_heuristic(self):
+        self.assertEqual(request_key('GET', '/x', ''), request_key('GET', '/x', ''))
+        self.assertNotEqual(request_key('GET', '/x', ''), request_key('POST', '/x', ''))
+        self.assertTrue(api_like('/api/items', {}))
+        self.assertTrue(api_like('/other', {'Content-Type': 'application/json'}))
+        self.assertFalse(api_like('/about', {}))
+
+    def test_external_report_excludes_training_overlap_and_raw_requests(self):
+        root_code = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rows = [{'method': 'GET', 'url': f'/{label}/{group}/{i}', 'headers': '{}', 'body': '',
+                     'label': label, 'group_id': f'{label}-{group}'}
+                    for label in ('benign', 'sqli') for group in range(4) for i in range(2)]
+            dataset, candidate = root / 'dataset.csv', root / 'candidate'
+            pd.DataFrame(rows).to_csv(dataset, index=False)
+            run = lambda *args: subprocess.run([sys.executable, *map(str, args)], capture_output=True, text=True)
+            trained = run(root_code / 'ml-service/train.py', '--dataset', dataset, '--output-dir', candidate)
+            self.assertEqual(trained.returncode, 0, trained.stderr)
+            validation = root / 'validation.json'
+            selected = run(root_code / 'ml-service/threshold_sweep.py', '--dataset', dataset, '--candidate-dir', candidate,
+                           '--max-fpr', '1', '--out', validation)
+            self.assertEqual(selected.returncode, 0, selected.stderr)
+            split = json.loads((candidate / 'splits.json').read_text())
+            known = next(row for row in rows if row['group_id'] in split['groups']['train'])
+            source = root / 'sources'
+            source.mkdir()
+            site = source / 'site.json'
+            site.write_text(json.dumps([{'method': known['method'], 'url': known['url'], 'headers': {}, 'data': ''},
+                                        {'method': 'GET', 'url': '/secret-never-emit', 'headers': {}, 'data': ''}]))
+            (source / 'manifest.json').write_text(json.dumps({'files': [{'name': 'site.json', 'sha256': sha256(site)}]}))
+            report = root / 'result.json'
+            evaluated = run(root_code / 'evaluation/evaluate_external.py', '--source-dir', source, '--dataset', dataset,
+                            '--candidate-dir', candidate, '--validation-report', validation,
+                            '--compare-candidate-dir', candidate, '--compare-validation-report', validation, '--out', report)
+            self.assertEqual(evaluated.returncode, 0, evaluated.stderr)
+            data = json.loads(report.read_text())
+            self.assertEqual(data['excluded']['exact_train_overlap'], 1)
+            self.assertEqual(data['groups'][0]['total'], 1)
+            self.assertEqual(data['groups'][0]['baseline_flagged'], data['groups'][0]['flagged'])
+            self.assertEqual(data['groups'][0]['newly_flagged'], 0)
+            self.assertNotIn('secret-never-emit', report.read_text())
+            waf = source / 'waf-bench.jsonl'
+            waf.write_text(json.dumps({'id': 'a', 'label': 'malicious', 'category': 'ssrf', 'method': 'GET',
+                                       'path': '/fetch', 'query': {'url': 'https://example.invalid'},
+                                       'headers': {}, 'body': None}) + '\n')
+            candidate2 = root / 'candidate2'
+            trained2 = run(root_code / 'ml-service/train.py', '--dataset', dataset, '--output-dir', candidate2,
+                           '--waf-development', waf, '--waf-repetitions', '1', '--augment-command', '2')
+            self.assertEqual(trained2.returncode, 0, trained2.stderr)
+            validation2 = root / 'validation2.json'
+            selected2 = run(root_code / 'ml-service/threshold_sweep.py', '--dataset', dataset, '--candidate-dir', candidate2,
+                            '--max-fpr', '1', '--out', validation2)
+            self.assertEqual(selected2.returncode, 0, selected2.stderr)
+            (source / 'manifest.json').write_text(json.dumps({'files': [
+                {'name': 'site.json', 'sha256': sha256(site)}, {'name': waf.name, 'sha256': sha256(waf)}]}))
+            report2 = root / 'result2.json'
+            compared = run(root_code / 'evaluation/evaluate_external.py', '--source-dir', source, '--dataset', dataset,
+                           '--candidate-dir', candidate2, '--validation-report', validation2, '--waf-development', waf,
+                           '--compare-candidate-dir', candidate, '--compare-validation-report', validation, '--out', report2)
+            self.assertEqual(compared.returncode, 0, compared.stderr)
+            self.assertEqual(json.loads(report2.read_text())['excluded']['training_source_file'], 1)
+
+
+if __name__ == '__main__': unittest.main()
