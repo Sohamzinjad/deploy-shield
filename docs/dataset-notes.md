@@ -1,5 +1,7 @@
 # DeployShield Dataset & ML Evaluation Methodology
 
+> Historical notes on the original synthetic dataset. Use [ml-training.md](ml-training.md) for the current grouped dataset and evaluation workflow; the old split and threshold descriptions below no longer apply.
+
 ## 1. Dataset Generation
 
 The training dataset is fully **synthetically generated** by [`ml-service/data/gen_dataset.py`](../ml-service/data/gen_dataset.py).

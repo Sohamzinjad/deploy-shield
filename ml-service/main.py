@@ -6,7 +6,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from features import extract_feature_vector, extract_features_dict, FEATURE_COLUMNS
+from features import extract_for_columns, model_feature_columns
 
 
 app = FastAPI(
@@ -24,7 +24,9 @@ def load_model():
     global loaded_model_bundle
     if os.path.exists(MODEL_PATH):
         try:
-            loaded_model_bundle = joblib.load(MODEL_PATH)
+            bundle = joblib.load(MODEL_PATH)
+            model_feature_columns(bundle)
+            loaded_model_bundle = bundle
             print(f"[ML Service] Successfully loaded trained model from {MODEL_PATH}")
         except Exception as e:
             print(f"[ML Service Error] Failed loading model file: {e}")
@@ -75,19 +77,21 @@ def classify_request(payload: RequestPayload):
     if loaded_model_bundle is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Trained model not loaded. Please run 'python train.py' with a dataset in ml-service/data/ to generate models/baseline.pkl first."
+            detail="Trained model not loaded. See docs/ml-training.md for the candidate training workflow."
         )
 
     clf = loaded_model_bundle['model']
     
     # 1. Extract features as named DataFrame row (matches training feature names)
-    feat_dict = extract_features_dict(
+    columns = model_feature_columns(loaded_model_bundle)
+    feat_dict = extract_for_columns(
         payload.method,
         payload.url,
         payload.headers,
-        payload.body
+        payload.body,
+        columns
     )
-    feat_df = pd.DataFrame([feat_dict])[FEATURE_COLUMNS]
+    feat_df = pd.DataFrame([feat_dict])[columns]
 
     # 2. Predict probability distribution across classes
     probs = clf.predict_proba(feat_df)[0]
@@ -102,6 +106,6 @@ def classify_request(payload: RequestPayload):
         is_malicious=is_malicious,
         label=predicted_label,
         confidence=round(confidence, 4),
-        model_version="2.0.0-randomforest"
+        model_version=loaded_model_bundle.get('model_version', '2.0.0-randomforest')
     )
 

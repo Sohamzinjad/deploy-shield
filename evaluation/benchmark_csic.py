@@ -34,15 +34,14 @@ def main():
     import joblib
     import pandas as pd
     import sklearn
-    from features import FEATURE_COLUMNS, extract_features_dict
+    from features import model_feature_columns, extract_for_columns
     # Pickle/joblib can execute code: only load a trusted model artifact.
     bundle = joblib.load(args.model)
-    if bundle.get('feature_columns') != FEATURE_COLUMNS:
-        raise ValueError('Model feature schema does not match current extractor')
+    columns = model_feature_columns(bundle)
     rows = [json.loads(line) for line in args.dataset.read_text(encoding='utf-8').splitlines() if line.strip()]
     if not rows or any(r['original_label'] not in ('normal', 'anomalous') for r in rows):
         raise ValueError('Expected non-empty CSIC normal/anomalous records')
-    x = pd.DataFrame([extract_features_dict(r['method'], r['url'], r['headers'], r['body']) for r in rows])[FEATURE_COLUMNS]
+    x = pd.DataFrame([extract_for_columns(r['method'], r['url'], r['headers'], r['body'], columns) for r in rows])[columns]
     clf = bundle['model']
     probs = clf.predict_proba(x)
     best = probs.argmax(axis=1)
@@ -66,8 +65,10 @@ def main():
     report = {'model_sha256': hashlib.sha256(args.model.read_bytes()).hexdigest(),
               'dataset_sha256': hashlib.sha256(args.dataset.read_bytes()).hexdigest(),
               'python': platform.python_version(), 'sklearn': sklearn.__version__, 'pandas': pd.__version__,
-              'classes': list(map(str, clf.classes_)), 'features': FEATURE_COLUMNS,
-              'model_provenance': 'unverified existing artifact',
+              'classes': list(map(str, clf.classes_)), 'features': columns,
+              'model_provenance': {'training_dataset_sha256': bundle.get('dataset_sha256'),
+                                   'split_sha256': bundle.get('split_sha256'),
+                                   'note': 'Bundle metadata only; independently verify provenance'},
               'limitations': ['Anomalous is not equivalent to malicious; flag rate is not attack recall.',
                               'Direct model inputs retain dataset headers and body; gateway input differs.',
                               'Threshold sweep is descriptive; do not tune on this held-out dataset.'],

@@ -1,6 +1,6 @@
 # DeployShield ML Dataset Directory
 
-Place your dataset file (`dataset.csv` or any `.csv` file) in this directory before running `python train.py`.
+Training requires an explicitly selected CSV with provenance `group_id` values. The existing `dataset.csv` predates those IDs and cannot be safely split by payload family; do not use it with the new trainer. See [training instructions](../../docs/ml-training.md).
 
 ## Expected CSV Dataset Schema
 
@@ -13,6 +13,7 @@ The dataset should be a UTF-8 encoded CSV file containing the following columns:
 | `headers`   | String | JSON string or raw header key-value representations | `{"user-agent": "sqlmap/1.5"}` |
 | `body`      | String | Request body payload content (or empty string) | `<script>alert(1)</script>` |
 | `label`     | String | Target classification label | `benign`, `sqli`, `xss`, `cmd_injection` |
+| `group_id` | String | Provenance group shared by related examples, confined to one split | payload-family identifier |
 
 ## Example CSV Rows
 

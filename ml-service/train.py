@@ -1,107 +1,79 @@
-import os
-import pandas as pd
-import numpy as np
+"""Train a candidate model using provenance-grouped data, without deploying it."""
+import argparse
+import hashlib
+import json
+import random
+from pathlib import Path
 import joblib
-
+import pandas as pd
+import sklearn
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import classification_report, confusion_matrix, accuracy_score, ConfusionMatrixDisplay
+from features import FEATURE_COLUMNS_V2, extract_for_columns
 
-from features import extract_features_dict, FEATURE_COLUMNS
+REQUIRED = ['method', 'url', 'headers', 'body', 'label', 'group_id']
 
-DATA_DIR = os.path.join(os.path.dirname(__file__), 'data')
-MODELS_DIR = os.path.join(os.path.dirname(__file__), 'models')
-MODEL_PATH = os.path.join(MODELS_DIR, 'baseline.pkl')
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
+def load_dataset(path):
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    if any(c not in df.columns for c in REQUIRED):
+        raise ValueError('Dataset requires method, url, headers, body, label and provenance group_id; regenerate or provide reviewed groups')
+    if df.empty or (df['label'].str.strip() == '').any() or (df['group_id'].str.strip() == '').any():
+        raise ValueError('Labels and group_id must be non-empty')
+    if 'benign' not in set(df['label']) or df['label'].nunique() < 2:
+        raise ValueError('Dataset must include benign and at least one attack label')
+    if (df.groupby('group_id')['label'].nunique() > 1).any():
+        raise ValueError('Each provenance group must have a single label')
+    keys = ['method', 'url', 'headers', 'body']
+    if (df.groupby(keys, dropna=False)['label'].nunique() > 1).any() or (df.groupby(keys, dropna=False)['group_id'].nunique() > 1).any():
+        raise ValueError('Identical requests have conflicting labels or group_ids; reconcile before splitting')
+    return df.drop_duplicates(subset=keys + ['label', 'group_id']).reset_index(drop=True)
 
-def train():
-    os.makedirs(MODELS_DIR, exist_ok=True)
-    dataset_path = os.path.join(DATA_DIR, 'dataset.csv')
+def split_groups(df, seed=42):
+    rng = random.Random(seed)
+    parts = {'train': [], 'validation': [], 'test': []}
+    for label in sorted(df['label'].unique()):
+        groups = sorted(df.loc[df['label'] == label, 'group_id'].unique().tolist())
+        if len(groups) < 3:
+            raise ValueError(f'Label {label!r} needs at least three distinct provenance groups')
+        rng.shuffle(groups)
+        n_test = max(1, round(len(groups) * 0.15))
+        n_val = max(1, round(len(groups) * 0.15))
+        parts['test'].extend(groups[:n_test])
+        parts['validation'].extend(groups[n_test:n_test+n_val])
+        parts['train'].extend(groups[n_test+n_val:])
+    return {name: sorted(values) for name, values in parts.items()}
 
-    print(f"Loading dataset from: {dataset_path}")
-    df = pd.read_csv(dataset_path)
+def features(df):
+    return pd.DataFrame([extract_for_columns(r.method, r.url, r.headers, r.body, FEATURE_COLUMNS_V2)
+                         for r in df.itertuples()])[FEATURE_COLUMNS_V2]
 
-    df.fillna({'method': 'GET', 'url': '', 'headers': '{}', 'body': '', 'label': 'benign'}, inplace=True)
-    print(f"Dataset loaded: {len(df)} total rows.")
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--dataset', type=Path, required=True)
+    p.add_argument('--output-dir', type=Path, required=True, help='New empty directory for candidate and manifest')
+    p.add_argument('--seed', type=int, default=42)
+    args = p.parse_args()
+    df = load_dataset(args.dataset)
+    groups = split_groups(df, args.seed)
+    mask = df['group_id'].isin(groups['train'])
+    clf = RandomForestClassifier(n_estimators=200, min_samples_leaf=2, random_state=args.seed,
+                                 class_weight='balanced', n_jobs=-1)
+    clf.fit(features(df[mask]), df.loc[mask, 'label'])
+    args.output_dir.mkdir(parents=True, exist_ok=False)
+    manifest = {'dataset_sha256': sha256(args.dataset), 'seed': args.seed, 'groups': groups,
+                'counts': {s: int(df['group_id'].isin(g).sum()) for s, g in groups.items()},
+                'grouping': 'provided provenance group_id; no guarantee of semantic similarity',
+                'sklearn_version': sklearn.__version__, 'feature_columns': FEATURE_COLUMNS_V2,
+                'feature_code_sha256': sha256(Path(__file__).with_name('features.py'))}
+    manifest_path = args.output_dir / 'splits.json'
+    manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+    bundle = {'model': clf, 'feature_columns': FEATURE_COLUMNS_V2, 'classes': clf.classes_.tolist(),
+              'model_version': '3.0.0-header-features', 'dataset_sha256': manifest['dataset_sha256'],
+              'split_sha256': sha256(manifest_path), 'feature_code_sha256': manifest['feature_code_sha256']}
+    joblib.dump(bundle, args.output_dir / 'candidate.pkl')
+    print(json.dumps(manifest['counts'], indent=2))
+    print('Candidate saved; validation and test were not used for fitting. No model was deployed.')
 
-    # ── Duplicate check (leakage guard) ──────────────────────────────────────
-    n_dupes = df.duplicated(subset=['method', 'url', 'headers', 'body', 'label']).sum()
-    if n_dupes > 0:
-        print(f"[WARNING] {n_dupes} exact duplicate rows found — dropping them.")
-        df = df.drop_duplicates(subset=['method', 'url', 'headers', 'body', 'label'])
-        print(f"  Rows after dedup: {len(df)}")
-
-    print("\nLabel distribution:\n", df['label'].value_counts())
-
-    print("\nExtracting request features ...")
-    features_list = [
-        extract_features_dict(row['method'], row['url'], row['headers'], row['body'])
-        for _, row in df.iterrows()
-    ]
-    X = pd.DataFrame(features_list)[FEATURE_COLUMNS]
-    y = df['label'].astype(str)
-
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.20, random_state=42, stratify=y
-    )
-
-    print(f"\nTrain: {len(X_train)} samples | Test: {len(X_test)} samples")
-
-    # ── Majority-class baseline ───────────────────────────────────────────────
-    majority_class = y_train.value_counts().idxmax()
-    y_majority = pd.Series([majority_class] * len(y_test), index=y_test.index)
-    majority_acc = accuracy_score(y_test, y_majority)
-    print(f"\nMajority-class baseline (always predict '{majority_class}'): {majority_acc * 100:.2f}%")
-
-    # ── Train model ───────────────────────────────────────────────────────────
-    print("\nTraining RandomForestClassifier ...")
-    clf = RandomForestClassifier(
-        n_estimators=200,
-        max_depth=None,
-        min_samples_leaf=2,
-        random_state=42,
-        class_weight='balanced',
-        n_jobs=-1
-    )
-    clf.fit(X_train, y_train)
-
-    y_pred = clf.predict(X_test)
-    acc = accuracy_score(y_test, y_pred)
-
-    print("\n" + "=" * 70)
-    print(f"  MODEL ACCURACY: {acc * 100:.2f}%   (majority baseline: {majority_acc * 100:.2f}%)")
-    print("=" * 70)
-    print("\nPer-class classification report:")
-    print(classification_report(y_test, y_pred, digits=4))
-
-    print("\nConfusion matrix (rows=actual, cols=predicted):")
-    labels_order = sorted(clf.classes_)
-    cm = confusion_matrix(y_test, y_pred, labels=labels_order)
-    cm_df = pd.DataFrame(cm, index=[f"actual:{l}" for l in labels_order],
-                         columns=[f"pred:{l}" for l in labels_order])
-    print(cm_df.to_string())
-
-    # ── Feature importances ───────────────────────────────────────────────────
-    fi = pd.Series(clf.feature_importances_, index=FEATURE_COLUMNS).sort_values(ascending=False)
-    print("\nFeature importances:")
-    print(fi.to_string())
-
-    # ── Save model bundle ─────────────────────────────────────────────────────
-    model_bundle = {
-        'model': clf,
-        'feature_columns': FEATURE_COLUMNS,
-        'classes': clf.classes_.tolist(),
-        'metrics': {
-            'accuracy': acc,
-            'majority_baseline': majority_acc,
-            'test_samples': len(y_test)
-        }
-    }
-    joblib.dump(model_bundle, MODEL_PATH)
-    print(f"\n[SUCCESS] Model saved to: {MODEL_PATH}")
-
-
-if __name__ == '__main__':
-    train()
-
-
+if __name__ == '__main__': main()

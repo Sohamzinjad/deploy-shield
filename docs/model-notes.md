@@ -1,5 +1,7 @@
 # DeployShield ML Model Architecture & Training Methodology
 
+> Historical description of the original baseline. The current grouped training and validation workflow is documented in [ml-training.md](ml-training.md); the old split and threshold commands below no longer apply.
+
 This document outlines the machine learning pipeline, feature engineering matrix, model selection rationale, and metric evaluation logging for DeployShield's runtime security classifier.
 
 ---

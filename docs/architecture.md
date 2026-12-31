@@ -44,7 +44,7 @@ DeployShield is a lightweight application deployment gateway with an integrated 
 1. **Client Request**: An incoming HTTP request arrives at the Gateway (`http://localhost:8000/apps/:appId/*`).
 2. **ML Classification**: Prior to proxying the request, the Gateway extracts request metadata (`method`, `url`, `headers`, `body`) and calls `POST http://ml-service:8000/classify` on the `ml-service`.
 3. **Verdict Evaluation**:
-   - **Malicious**: If `is_malicious` is `true` (and confidence >= the calibrated threshold, default `0.30` from `ml-service/threshold_sweep.py`, runtime-adjustable via `POST /config`), the Gateway aborts proxying, returns an HTTP `403 Forbidden` response to the client, and posts the security violation log to `api-server` (`POST /api/logs`).
+   - **Malicious**: If `is_malicious` is `true` and confidence meets the configured threshold, observation mode logs a would-block decision and forwards the request. In enforce mode the gateway returns HTTP 403 and logs the event. Threshold selection for new candidates uses validation groups; it does not automatically change the gateway setting.
    - **Benign**: If `is_malicious` is `false`, the Gateway queries `api-server` for the target container address of `:appId` and proxies the request to the container.
 4. **Deploy Lifecycle**:
    - `build-service`: Accepts git URLs (or local template paths), clones the code, builds Docker container images locally, runs container instances on `deployshield-net`, and registers the container endpoints with `api-server`.

@@ -1,12 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { gzipSync } from 'node:zlib';
 
 process.env.ML_MODE = 'observe';
 process.env.ML_TIMEOUT_MS = '50';
+process.env.GATEWAY_MAX_BODY_BYTES = '4096';
+process.env.ML_MAX_BODY_BYTES = '64';
 test('observation mode forwards requests on detections and classifier failures', async () => {
   const { default: app } = await import('../src/index');
-  const upstream = http.createServer((_req, res) => res.end('upstream reached'));
+  const upstream = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(Buffer.from(chunk)));
+    req.on('end', () => res.end(req.method === 'GET' ? 'upstream reached' : Buffer.concat(chunks)));
+  });
   upstream.listen(0, '127.0.0.1');
   await new Promise<void>(resolve => upstream.once('listening', resolve));
   const upstreamPort = (upstream.address() as any).port;
@@ -14,6 +21,9 @@ test('observation mode forwards requests on detections and classifier failures',
   await new Promise<void>(resolve => server.once('listening', resolve));
   const port = (server.address() as any).port;
   const original = global.fetch;
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
   let mode = 'attack';
   let received: any;
   global.fetch = (async (url: any, options: any) => {
@@ -36,14 +46,59 @@ test('observation mode forwards requests on detections and classifier failures',
       let body = ''; res.on('data', chunk => body += chunk); res.on('end', () => resolve(`${res.statusCode}:${body}`));
     }).on('error', reject);
   });
+  const proxyBody = (body: string, contentType?: string) => new Promise<string>((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, path: '/apps/app-1/api?q=1', method: 'POST',
+      headers: { ...(contentType ? { 'content-type': contentType } : {}), 'user-agent': '<script>alert(1)</script>',
+        accept: 'application/json', authorization: 'secret', cookie: 'session=secret' } }, res => {
+      let data = ''; res.on('data', chunk => data += chunk); res.on('end', () => resolve(data));
+    });
+    req.on('error', reject); req.end(body);
+  });
+  const proxyBytes = (body: Buffer, headers: Record<string, string>) => new Promise<{status: number, body: Buffer}>((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, path: '/apps/app-1/api', method: 'POST', headers }, res => {
+      const chunks: Buffer[] = []; res.on('data', chunk => chunks.push(Buffer.from(chunk)));
+      res.on('end', () => resolve({status: res.statusCode!, body: Buffer.concat(chunks)}));
+    });
+    req.on('error', reject);
+    req.write(body.subarray(0, Math.floor(body.length / 2)));
+    req.end(body.subarray(Math.floor(body.length / 2)));
+  });
   try {
     for (mode of ['attack', 'unavailable', 'invalid', 'timeout']) assert.equal(await request(), 404);
     assert.equal(received.url, '/unknown?q=1');
     assert.equal(received.body, '{"value":"hello"}');
     assert.equal(received.headers['user-agent'], 'test');
     for (mode of ['attack', 'unavailable', 'invalid', 'timeout']) assert.equal(await proxyRequest(), '200:upstream reached');
+    mode = 'attack';
+    for (const [body, type] of [['{ "x": "a&b" }', 'application/json'], ['x=a%26b&x=c', 'application/x-www-form-urlencoded']]) {
+      assert.equal(await proxyBody(body, type), body);
+      assert.equal(received.body, body);
+      assert.equal(received.headers['user-agent'], '<script>alert(1)</script>');
+      assert.equal(received.headers.accept, 'application/json');
+      assert.equal(received.headers.authorization, undefined);
+      assert.equal(received.headers.cookie, undefined);
+    }
+    assert.equal(await proxyBody('binary payload', 'application/octet-stream'), 'binary payload');
+    assert.equal(received.body, '');
+    assert.equal(await proxyBody('plain untyped body'), 'plain untyped body');
+    assert.equal(received.body, 'plain untyped body');
+    const longBody = Buffer.from('x'.repeat(200));
+    const longResponse = await proxyBytes(longBody, { 'content-type': 'text/plain' });
+    assert.equal(longResponse.status, 200);
+    assert.deepEqual(longResponse.body, longBody);
+    assert.equal(received.body, 'x'.repeat(64));
+    assert.ok(warnings.some(message => message.includes('inspection truncated')));
+    const zipped = gzipSync(Buffer.from('{"test":"compressed"}'));
+    const gzipResponse = await proxyBytes(zipped, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+    assert.equal(gzipResponse.status, 200);
+    assert.deepEqual(gzipResponse.body, zipped);
+    assert.equal(received.body, '');
+    assert.ok(warnings.some(message => message.includes('Compressed body forwarded')));
+    const oversized = await proxyBytes(Buffer.alloc(4097, 120), { 'content-type': 'text/plain' });
+    assert.equal(oversized.status, 413);
   } finally {
     global.fetch = original;
+    console.warn = originalWarn;
     await new Promise<void>(resolve => server.close(() => resolve()));
     await new Promise<void>(resolve => upstream.close(() => resolve()));
   }

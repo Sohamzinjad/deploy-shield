@@ -20,7 +20,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ML_DIR = os.path.join(SCRIPT_DIR, '..', 'ml-service')
 sys.path.insert(0, ML_DIR)
 
-from features import extract_features_dict, FEATURE_COLUMNS
+from features import extract_for_columns, model_feature_columns
 
 MODEL_PATH = os.path.join(ML_DIR, 'models', 'baseline.pkl')
 
@@ -55,9 +55,9 @@ def main():
     print(f"Confidence threshold: {threshold}")
 
     feats = pd.DataFrame([
-        extract_features_dict(r['method'], r['url'], r['headers'], r['body'])
+        extract_for_columns(r['method'], r['url'], r['headers'], r['body'], model_feature_columns(bundle))
         for _, r in df.iterrows()
-    ])[FEATURE_COLUMNS]
+    ])[model_feature_columns(bundle)]
 
     proba = clf.predict_proba(feats)
     classes = np.array(clf.classes_)

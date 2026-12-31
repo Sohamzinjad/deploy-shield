@@ -1,6 +1,8 @@
 import re
 import math
 import json
+import hashlib
+from pathlib import Path
 from typing import Dict, Any, Union, List
 from urllib.parse import unquote, urlparse
 
@@ -58,9 +60,14 @@ CMD_PATTERNS = [
     r'python[0-9]?\s+-c',
     r'perl\s+-e',
 ]
+V2_CMD_PATTERNS = [r'\bpowershell(?:\.exe)?\b', r'\binvoke-webrequest\b', r'\binvoke-expression\b']
+V2_XSS_PATTERNS = [r'<[a-z_][\w.-]*:script\b[^>]*>']
 
 
 _METHOD_LIST = ['get', 'post', 'put', 'delete', 'patch', 'head', 'options']
+INSPECTED_HEADERS = ('user-agent', 'content-type', 'accept')
+MAX_HEADER_VALUE_LENGTH = 4096
+MAX_FEATURE_BODY_BYTES = 65536
 
 
 def _iterative_unquote(s: str, max_passes: int = 3) -> str:
@@ -159,6 +166,22 @@ def extract_features_dict(method: str, url: str, headers: Union[str, dict, None]
         'header_count': header_count,
     }
     feat.update(method_onehot)
+    try:
+        parsed_headers = json.loads(headers) if isinstance(headers, str) else headers
+    except (ValueError, TypeError):
+        parsed_headers = {}
+    if not isinstance(parsed_headers, dict):
+        parsed_headers = {}
+    # Only inspect an explicit non-credential allowlist; never expose header values in features.
+    selected = {str(k).lower(): str(v)[:MAX_HEADER_VALUE_LENGTH] for k, v in parsed_headers.items()
+                if str(k).lower() in INSPECTED_HEADERS and isinstance(v, str)}
+    header_text = _iterative_unquote(' '.join(selected.values())).lower()
+    feat.update({
+        'header_sqli_pattern_count': sum(len(re.findall(p, header_text)) for p in SQLI_PATTERNS),
+        'header_xss_pattern_count': sum(len(re.findall(p, header_text)) for p in XSS_PATTERNS + V2_XSS_PATTERNS),
+        'header_cmd_pattern_count': sum(len(re.findall(p, header_text)) for p in CMD_PATTERNS + V2_CMD_PATTERNS),
+        'cmd_powershell_pattern_count': sum(len(re.findall(p, combined_str)) for p in V2_CMD_PATTERNS),
+    })
     return feat
 
 
@@ -182,6 +205,40 @@ FEATURE_COLUMNS = [
     'method_head',
     'method_options',
 ]
+
+FEATURE_COLUMNS_V2 = FEATURE_COLUMNS + [
+    'header_sqli_pattern_count', 'header_xss_pattern_count', 'header_cmd_pattern_count',
+    'cmd_powershell_pattern_count',
+]
+
+
+def model_feature_columns(bundle):
+    columns = bundle.get('feature_columns')
+    if columns not in (FEATURE_COLUMNS, FEATURE_COLUMNS_V2):
+        raise ValueError('Unsupported model feature schema')
+    if columns == FEATURE_COLUMNS_V2 and bundle.get('feature_code_sha256') != hashlib.sha256(Path(__file__).read_bytes()).hexdigest():
+        raise ValueError('Model was trained with a different feature extractor')
+    return columns
+
+
+def extract_for_columns(method, url, headers, body, columns):
+    if columns == FEATURE_COLUMNS_V2:
+        try:
+            headers = json.loads(headers) if isinstance(headers, str) else headers
+        except (ValueError, TypeError):
+            headers = {}
+        if not isinstance(headers, dict):
+            headers = {}
+        encoding = next((str(v).strip().lower() for k, v in headers.items() if str(k).lower() == 'content-encoding'), 'identity')
+        headers = {str(k).lower(): v[:MAX_HEADER_VALUE_LENGTH] for k, v in headers.items()
+                   if str(k).lower() in INSPECTED_HEADERS and isinstance(v, str)}
+        content_type = headers.get('content-type', '').lower()
+        body_prefix = (body or '').encode('utf-8')[:MAX_FEATURE_BODY_BYTES]
+        body = body_prefix.decode('utf-8', errors='replace')
+        unlabeled_text = not content_type and '\x00' not in body and body.encode('utf-8') == body_prefix
+        if encoding != 'identity' or (not unlabeled_text and not re.match(r'^(application/(json|[\w.+-]+\+json|x-www-form-urlencoded)(?:\s*;|$)|text/)', content_type)):
+            body = ''
+    return extract_features_dict(method, url, headers, body)
 
 
 def extract_feature_vector(method: str, url: str, headers: Union[str, dict, None], body: str) -> List[float]:

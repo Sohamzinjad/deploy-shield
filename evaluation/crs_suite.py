@@ -51,12 +51,12 @@ def main():
     if not 0 <= args.threshold <= 1: p.error('threshold must be between 0 and 1')
     import joblib
     import pandas as pd
-    from features import FEATURE_COLUMNS, extract_features_dict
+    from features import model_feature_columns, extract_for_columns
     cases = load_cases(args.crs)
     bundle = joblib.load(args.model)  # Trusted local artifacts only.
-    if bundle.get('feature_columns') != FEATURE_COLUMNS: raise ValueError('Model feature schema mismatch')
+    columns = model_feature_columns(bundle)
     classifier = bundle['model']
-    x = pd.DataFrame([extract_features_dict(**r['request']) for r in cases])[FEATURE_COLUMNS]
+    x = pd.DataFrame([extract_for_columns(**r['request'], columns=columns) for r in cases])[columns]
     probabilities = classifier.predict_proba(x)
     for i, case in enumerate(cases):
         j = probabilities[i].argmax()

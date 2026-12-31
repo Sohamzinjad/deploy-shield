@@ -14,6 +14,12 @@ const ML_MODE = process.env.ML_MODE || 'observe';
 if (!['observe', 'enforce'].includes(ML_MODE)) throw new Error('ML_MODE must be observe or enforce');
 const ML_TIMEOUT_MS = Number(process.env.ML_TIMEOUT_MS || 2000);
 if (!Number.isFinite(ML_TIMEOUT_MS) || ML_TIMEOUT_MS <= 0) throw new Error('ML_TIMEOUT_MS must be positive');
+const MAX_BODY_BYTES = Number(process.env.GATEWAY_MAX_BODY_BYTES || 10 * 1024 * 1024);
+const MAX_INSPECTION_BYTES = Number(process.env.ML_MAX_BODY_BYTES || 64 * 1024);
+if (!Number.isSafeInteger(MAX_BODY_BYTES) || MAX_BODY_BYTES < 1 || MAX_BODY_BYTES > 100 * 1024 * 1024 ||
+    !Number.isSafeInteger(MAX_INSPECTION_BYTES) || MAX_INSPECTION_BYTES < 1 || MAX_INSPECTION_BYTES > MAX_BODY_BYTES || MAX_INSPECTION_BYTES > 65536) {
+  throw new Error('Invalid body limits: ML_MAX_BODY_BYTES <= 65536 and <= GATEWAY_MAX_BODY_BYTES <= 104857600');
+}
 
 // ── Latency tracking ─────────────────────────────────────────────────────────
 const MAX_LATENCY_SAMPLES = 1000;
@@ -43,8 +49,31 @@ function getLatencyStats(): { p50_ms: number; p95_ms: number; request_count: num
 
 
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+// Administrative JSON remains parsed; proxied request bodies stay byte-identical.
+app.use('/config', express.json({ limit: '100kb' }));
+app.use((req, res, next) => {
+  // Capture wire bytes without decompression. Bound total memory per request.
+  if (req.readableEnded) { (req as any).rawProxyBody = Buffer.alloc(0); return next(); }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let rejected = false;
+  req.on('data', (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      if (!rejected) { rejected = true; res.status(413).json({ error: 'Request body exceeds gateway limit' }); }
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('end', () => {
+    if (rejected) return;
+    const raw = Buffer.concat(chunks);
+    (req as any).rawProxyBody = raw;
+    req.body = raw;
+    next();
+  });
+  req.on('error', next);
+});
 
 // Enable CORS for frontend requests
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -117,16 +146,25 @@ const mlSecurityMiddleware = async (req: Request, res: Response, next: NextFunct
   }
 
   try {
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    const rawBody = (req as any).rawProxyBody as Buffer;
+    const contentEncoding = String(req.headers['content-encoding'] || 'identity').trim().toLowerCase();
+    const compressed = contentEncoding !== 'identity';
+    const inspectionBytes = rawBody.subarray(0, MAX_INSPECTION_BYTES);
+    const textBody = inspectionBytes.toString('utf8');
+    const unlabeledText = !contentType && !textBody.includes('\u0000') && Buffer.from(textBody, 'utf8').equals(inspectionBytes);
+    const inspectBody = unlabeledText || /^(application\/(json|[\w.+-]+\+json|x-www-form-urlencoded)(?:\s*;|$)|text\/)/.test(contentType);
+    if (compressed && rawBody.length) console.warn('[ML ALERT] Compressed body forwarded without ML body inspection');
+    else if (inspectBody && rawBody.length > MAX_INSPECTION_BYTES) console.warn('[ML ALERT] Request body inspection truncated at configured limit');
     const payload = {
       method: req.method,
       url: req.originalUrl,
       headers: {
-        'user-agent': req.headers['user-agent'] || '',
-        'content-type': req.headers['content-type'] || ''
+        ...Object.fromEntries(['user-agent', 'content-type', 'accept']
+          .filter(name => typeof req.headers[name] === 'string')
+          .map(name => [name, String(req.headers[name]).slice(0, 4096)]))
       },
-      body: req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0
-        ? JSON.stringify(req.body)
-        : (typeof req.body === 'string' ? req.body : '')
+      body: !compressed && inspectBody ? textBody : ''
     };
 
     // 1. Send request metadata to ml-service /classify endpoint (timed)
@@ -250,6 +288,9 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
 
       // Proxy request directly to container root — preserves root-relative paths, SPAs, and WebSockets!
       proxy(targetUrl, {
+        parseReqBody: false,
+        proxyReqBodyDecorator: (_body, originalReq) => (originalReq as any).rawProxyBody,
+        proxyReqOptDecorator: (options) => { delete options.headers['transfer-encoding']; return options; },
         proxyReqPathResolver: (proxyReq) => proxyReq.originalUrl
       })(req, res, next);
     } catch (err: any) {
@@ -287,6 +328,9 @@ app.use('/apps/:appId', mlSecurityMiddleware, async (req: Request, res: Response
 
     // Dynamic proxy to container targetUrl
     proxy(targetUrl, {
+      parseReqBody: false,
+      proxyReqBodyDecorator: (_body, originalReq) => (originalReq as any).rawProxyBody,
+      proxyReqOptDecorator: (options) => { delete options.headers['transfer-encoding']; return options; },
       proxyReqPathResolver: (proxyReq) => {
         // Strip /apps/:appId prefix so container receives subpath (e.g. /apps/app-1/hello -> /hello)
         const subpath = proxyReq.originalUrl.replace(new RegExp(`^/apps/${appId}`), '');

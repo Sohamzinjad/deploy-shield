@@ -24,7 +24,7 @@ python evaluation/benchmark_csic.py --dataset evaluation/private/csic.jsonl --mo
 
 Both commands refuse to overwrite output. The importer validates request and header shapes, writes a source/output SHA-256 manifest, and fails on malformed records. Confirm source counts and inspect rejected files before relying on a run. Normal/anomalous are the source labels: anomalies include requests without malicious intent. Thus the anomaly flag rate is not attack recall, and the normal flag rate is not a real-world false-positive guarantee. The old, generated, single-application data are not representative of current website and API traffic. Confidence intervals quantify sampling uncertainty under their assumptions, not dataset bias.
 
-The benchmark evaluates normalized requests directly; the gateway currently reduces headers and reserializes parsed bodies, so live results may differ. The sweep is descriptive; do not use this held-out dataset to choose a threshold. Outputs include hashes and dependency versions; inspect them before comparison.
+The benchmark evaluates normalized requests directly, while the gateway applies request limits and only inspects supported text content types; live results may differ. Legacy and version 2 models use their own feature schemas. The sweep is descriptive; do not use this held-out dataset to choose a threshold. Outputs include hashes and dependency versions; inspect them before comparison.
 
 ## CRS suite
 

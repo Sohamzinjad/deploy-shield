@@ -28,6 +28,8 @@ The API authenticates dashboard calls with JWTs. Gateway configuration requires 
 
 `ML_MODE=observe` is the default: classifier failures and timeouts generate an `[ML ALERT]` log and requests continue. Monitor those logs with your logging/alerting system; the application does not send external alerts. `ML_MODE=enforce` blocks above-threshold classifications and returns 503 if classification fails. `ML_TIMEOUT_MS` defaults to 2000. This mode concerns the ML classifier only; it is not a substitute for a WAF or isolation. See [benchmark instructions](evaluation/README.md).
 
+For grouped training, validation, and held-out testing, see [ML training](docs/ml-training.md). The gateway buffers bodies up to a configurable maximum (10 MiB by default) and inspects at most 64 KiB. Binary and compressed bodies are forwarded without ML body inspection; truncated or compressed text inspection produces an alert log.
+
 ## Development checks
 
 ```sh

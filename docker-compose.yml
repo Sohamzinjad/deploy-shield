@@ -54,6 +54,8 @@ services:
       CONFIDENCE_THRESHOLD: ${CONFIDENCE_THRESHOLD:-0.30}
       ML_MODE: ${ML_MODE:-observe}
       ML_TIMEOUT_MS: ${ML_TIMEOUT_MS:-2000}
+      GATEWAY_MAX_BODY_BYTES: ${GATEWAY_MAX_BODY_BYTES:-10485760}
+      ML_MAX_BODY_BYTES: ${ML_MAX_BODY_BYTES:-65536}
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3000}
     depends_on:
       ml-service: { condition: service_started }
