@@ -104,6 +104,21 @@ def augment_command_training(train_df, count, seed):
         examples.append(row)
     return pd.concat([train_df, pd.DataFrame(examples)], ignore_index=True)
 
+def augment_address_training(train_df, count, seed):
+    """Add synthetic address-like search values to the training split only."""
+    if not count:
+        return train_df
+    rng = random.Random(seed + 2)
+    streets = ('maple', 'cedar', 'orchard', 'meadow', 'harbor', 'willow', 'pine', 'garden', 'river', 'oak')
+    types = ('street', 'avenue', 'road', 'lane', 'plaza', 'c/', 'calle')
+    examples = []
+    for i in range(count):
+        value = f'{rng.choice(types)} {rng.choice(streets)} {rng.choice(streets)}, {rng.randrange(1, 240)}, {rng.randrange(1, 25)}{rng.choice(("a", "b", "-c", "?d", ""))}'
+        examples.append({'method': 'GET', 'url': '/search?' + urlencode({'q': value}),
+                         'headers': json.dumps({'accept': 'text/html'}), 'body': '', 'label': 'benign',
+                         'group_id': f'synthetic-address-training:{i}'})
+    return pd.concat([train_df, pd.DataFrame(examples)], ignore_index=True)
+
 def website_training_rows(source_dir, per_site, seed):
     """Sample fixed development capture files; return allowlisted fields only."""
     source_dir = Path(source_dir)
@@ -185,6 +200,7 @@ def main():
     p.add_argument('--min-samples-leaf', type=int, default=2)
     p.add_argument('--augment-benign', type=int, default=0, help='Synthetic technical-text examples added to training only')
     p.add_argument('--augment-command', type=int, default=0, help='Synthetic command-body examples added to training only')
+    p.add_argument('--augment-address', type=int, default=0, help='Synthetic address-like benign queries added to training only')
     p.add_argument('--website-training-dir', type=Path, help='Private designated website development set')
     p.add_argument('--website-per-site', type=int, default=1000)
     p.add_argument('--waf-development', type=Path, help='Previously inspected WAF-Bench data used for training only')
@@ -197,6 +213,8 @@ def main():
         p.error('--augment-benign must be between 0 and 100000')
     if not 0 <= args.augment_command <= 100000:
         p.error('--augment-command must be between 0 and 100000')
+    if not 0 <= args.augment_address <= 100000:
+        p.error('--augment-address must be between 0 and 100000')
     if not 1 <= args.website_per_site <= 10000:
         p.error('--website-per-site must be between 1 and 10000')
     if not 1 <= args.waf_repetitions <= 100:
@@ -209,6 +227,7 @@ def main():
                                  class_weight=None if args.class_weight == 'none' else args.class_weight, n_jobs=-1)
     fit_data = augment_benign_training(df[mask], args.augment_benign, args.seed)
     fit_data = augment_command_training(fit_data, args.augment_command, args.seed)
+    fit_data = augment_address_training(fit_data, args.augment_address, args.seed)
     augmented = fit_data.iloc[int(mask.sum()):]
     if any(row in reserved for row in augmented[['method', 'url', 'body']].itertuples(index=False, name=None)):
         raise ValueError('Synthetic augmentation overlaps reserved validation or test requests')
@@ -236,6 +255,7 @@ def main():
                 'sklearn_version': sklearn.__version__, 'feature_columns': FEATURE_COLUMNS_V2,
                 'model_parameters': {'class_weight': args.class_weight, 'min_samples_leaf': args.min_samples_leaf, 'n_estimators': 200,
                                      'augment_benign': args.augment_benign, 'augment_command': args.augment_command,
+                                     'augment_address': args.augment_address,
                                      'decision_policy': args.decision_policy},
                 'website_training': website_metadata,
                 'waf_development': waf_metadata,

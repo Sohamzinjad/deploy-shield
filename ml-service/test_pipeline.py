@@ -9,11 +9,21 @@ import numpy as np
 from unittest.mock import patch
 from features import FEATURE_COLUMNS, FEATURE_COLUMNS_V2, extract_for_columns, model_feature_columns
 from decision_scores import decision_scores, model_policy
-from train import augment_benign_training, augment_command_training, load_dataset, sha256, split_groups, website_training_rows, waf_development_rows
+from train import augment_address_training, augment_benign_training, augment_command_training, load_dataset, sha256, split_groups, website_training_rows, waf_development_rows
 from data import gen_dataset
 
 
 class PipelineTests(unittest.TestCase):
+    def test_address_augmentation_is_reproducible_and_training_only(self):
+        train = pd.DataFrame([{'method': 'GET', 'url': '/', 'headers': '{}', 'body': '',
+                               'label': 'benign', 'group_id': 'train'}])
+        out = augment_address_training(train, 20, 42)
+        self.assertEqual(len(train), 1)
+        self.assertEqual(len(out), 21)
+        self.assertEqual(set(out.label), {'benign'})
+        self.assertEqual(out.to_dict('records'), augment_address_training(train, 20, 42).to_dict('records'))
+        self.assertEqual(augment_address_training(train, 0, 42).to_dict('records'), train.to_dict('records'))
+
     def test_experimental_attack_mass_scoring_and_live_guard(self):
         probs = np.array([[0.3, 0.36, 0.34], [0.8, 0.1, 0.1]])
         labels, scores, eligible = decision_scores(probs, ['benign', 'cmdi', 'xss'], 'attack_mass')

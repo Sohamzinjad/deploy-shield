@@ -33,9 +33,9 @@ class ExternalInputTests(unittest.TestCase):
             for i in range(2):
                 p = root / f'dev{i}.json'
                 p.write_text(json.dumps({**common, 'source_manifest_sha256': f'source{i}', 'development_sweep': [
-                    {'threshold': .75, 'benign_flagged': 11, 'baseline_benign_flagged': 10, 'malicious_flagged': 100},
-                    {'threshold': .80, 'benign_flagged': 9, 'baseline_benign_flagged': 10, 'malicious_flagged': 90},
-                    {'threshold': .85, 'benign_flagged': 8, 'baseline_benign_flagged': 10, 'malicious_flagged': 80},
+                    {'threshold': .75, 'benign_flagged': 9, 'baseline_benign_flagged': 10, 'malicious_flagged': 100, 'baseline_malicious_lost': 1},
+                    {'threshold': .80, 'benign_flagged': 9, 'baseline_benign_flagged': 10, 'malicious_flagged': 90, 'baseline_malicious_lost': 0},
+                    {'threshold': .85, 'benign_flagged': 8, 'baseline_benign_flagged': 10, 'malicious_flagged': 80, 'baseline_malicious_lost': 0},
                 ]}))
                 reports.append(p)
             out = root / 'selection.json'

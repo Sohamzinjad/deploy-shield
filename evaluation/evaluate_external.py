@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'ml-service'))
 from features import extract_for_columns, model_feature_columns
 from decision_scores import decision_scores, model_policy
-from train import augment_benign_training, augment_command_training, load_dataset, sha256, website_training_rows, waf_development_rows
+from train import augment_address_training, augment_benign_training, augment_command_training, load_dataset, sha256, website_training_rows, waf_development_rows
 from payload_overlap import payload_key, training_payload_keys
 
 
@@ -77,6 +77,7 @@ def main():
     count = split.get('model_parameters', {}).get('augment_benign', 0)
     training = augment_benign_training(training, count, split['seed'])
     training = augment_command_training(training, split.get('model_parameters', {}).get('augment_command', 0), split['seed'])
+    training = augment_address_training(training, split.get('model_parameters', {}).get('augment_address', 0), split['seed'])
     website_training = split.get('website_training')
     if website_training:
         if not args.website_training_dir:
@@ -164,22 +165,29 @@ def main():
         compare_split_path = args.compare_candidate_dir / 'splits.json'
         compare_split = json.loads(compare_split_path.read_text())
         compare_val = json.loads(args.compare_validation_report.read_text())
+        if (not args.development_sweep and compare_val.get('selection_split') == 'development' and
+                sha256(args.source_dir / 'manifest.json') in compare_val.get('development_source_manifest_hashes', [])):
+            raise ValueError('Comparison development source cannot be reused as an independent test')
         compare_params = compare_split['model_parameters']
         candidate_params = split['model_parameters']
         same_training = ({k: v for k, v in compare_params.items() if k != 'decision_policy'} ==
                          {k: v for k, v in candidate_params.items() if k != 'decision_policy'} and
                          compare_split.get('waf_development') == split.get('waf_development'))
-        subset_training = ({k: v for k, v in compare_params.items() if k not in ('augment_command', 'decision_policy')} ==
-                           {k: v for k, v in candidate_params.items() if k not in ('augment_command', 'decision_policy')} and
+        subset_training = ({k: v for k, v in compare_params.items() if k not in ('augment_command', 'augment_address', 'decision_policy')} ==
+                           {k: v for k, v in candidate_params.items() if k not in ('augment_command', 'augment_address', 'decision_policy')} and
                            compare_params.get('augment_command', 0) == 0 and compare_split.get('waf_development') is None)
+        address_subset = ({k: v for k, v in compare_params.items() if k not in ('augment_address', 'decision_policy')} ==
+                          {k: v for k, v in candidate_params.items() if k not in ('augment_address', 'decision_policy')} and
+                          compare_params.get('augment_address', 0) == 0 and
+                          compare_split.get('waf_development') == split.get('waf_development'))
         if (compare_split['dataset_sha256'] != split['dataset_sha256'] or
             compare_split['groups'] != split['groups'] or compare_split['seed'] != split['seed'] or
-            not (same_training or subset_training) or
+            not (same_training or subset_training or address_subset) or
             compare_split.get('website_training') != split.get('website_training') or
             compare_split.get('training_code_sha256') != split.get('training_code_sha256') or
             compare_val.get('model_sha256') != sha256(compare_path) or
             compare_val.get('split_sha256') != sha256(compare_split_path) or
-            compare_val.get('dataset_sha256') != split['dataset_sha256'] or compare_val.get('selection_split') != 'validation'):
+            compare_val.get('dataset_sha256') != split['dataset_sha256'] or compare_val.get('selection_split') not in ('validation', 'development')):
             raise ValueError('Comparison candidate training sources are not a verified subset of candidate training')
         baseline = joblib.load(compare_path)
         if model_feature_columns(baseline) != columns or baseline.get('split_sha256') != sha256(compare_split_path):
@@ -260,6 +268,8 @@ def main():
             {'threshold': round(float(t), 2),
              'benign_flagged': int((eligible & (scores >= round(float(t), 2)) & benign).sum()),
              'malicious_flagged': int((eligible & (scores >= round(float(t), 2)) & malicious).sum()),
+             'baseline_malicious_lost': int((baseline_flagged & ~(eligible & (scores >= round(float(t), 2))) & malicious).sum()),
+             'new_benign_flagged': int((~baseline_flagged & eligible & (scores >= round(float(t), 2)) & benign).sum()),
              'baseline_benign_flagged': int((baseline_flagged & benign).sum()),
              'baseline_malicious_flagged': int((baseline_flagged & malicious).sum())}
             for t in np.arange(0.30, 1.001, 0.01)]

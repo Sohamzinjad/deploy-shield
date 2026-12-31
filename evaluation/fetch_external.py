@@ -16,6 +16,7 @@ WEBSITE_SETS = {
     'final-test': ('asos', 'alibaba_hl', 'amazonfresh', 'beautylish', 'aliexpress_hl', 'americanas'),
     'fresh-test': ('all_jobs', 'aolsearch', 'bloomberg', 'burgeranch', 'carrefour', 'carolina_lemke'),
     'fresh-test-2': ('blueapron', 'buydig', 'bing', 'caviar', 'cafepress_ni', 'catch'),
+    'fresh-test-3': ('4shared', 'ask', 'backcountry_ni', 'banggood', 'bathandbodyworks_ni', 'bilibili'),
 }
 WAF_REVISION = '674f8bdcfc2d177beaf323cb80d3d889baaff063'
 WAF_URL = f'https://huggingface.co/datasets/netgoat-ai/WAF-Bench/resolve/{WAF_REVISION}/test.jsonl'

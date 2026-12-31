@@ -36,7 +36,10 @@ def main():
         # Increasing the validation-selected cutoff preserves its validation FPR bound.
         if threshold < validation['selected']['threshold']: continue
         rows = [g[threshold] for g in grids]
-        if all(row['benign_flagged'] <= row['baseline_benign_flagged'] for row in rows):
+        # A higher total recall can hide attacks that the reference detected but
+        # the candidate misses. Missing paired counts is not evidence of safety.
+        if all(row.get('baseline_malicious_lost') == 0 and
+               row['benign_flagged'] <= row['baseline_benign_flagged'] for row in rows):
             eligible.append({'threshold': threshold, 'malicious_flagged': sum(row['malicious_flagged'] for row in rows),
                              'source_counts': rows})
     if not eligible or max(row['malicious_flagged'] for row in eligible) == 0:
