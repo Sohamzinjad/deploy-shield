@@ -19,6 +19,7 @@ from train import augment_address_training, augment_benign_training, augment_com
 from payload_overlap import payload_key, training_payload_keys
 from shadow_indicators import indicators
 from additional_indicators import indicators as extra_indicators
+from refinement_indicators import indicators as refinement_indicators
 
 
 def request_key(method, url, body):
@@ -63,11 +64,15 @@ def main():
     p.add_argument('--extra-development-mode', action='store_true')
     p.add_argument('--extra-development-manifest', type=Path, action='append', default=[])
     p.add_argument('--compare-with-shadow', action='store_true', help='Include the existing URL indicators in the comparison')
+    p.add_argument('--refinement-indicators', action='store_true', help='Apply additional offline indicators')
+    p.add_argument('--refinement-development-mode', action='store_true')
+    p.add_argument('--refinement-development-manifest', type=Path, action='append', default=[])
+    p.add_argument('--compare-with-extra', action='store_true', help='Include prior URL/body indicators in comparison')
     p.add_argument('--development-sweep', action='store_true', help='Inspect thresholds on development data only; never use on a final holdout')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     source = json.loads((args.source_dir / 'manifest.json').read_text())
-    if (args.shadow_indicators or args.extra_indicators) and args.development_sweep:
+    if (args.shadow_indicators or args.extra_indicators or args.refinement_indicators) and args.development_sweep:
         raise ValueError('Primary threshold sweep does not include shadow indicators')
     shadow_hashes = [sha256(path) for path in args.shadow_development_manifest]
     if args.shadow_indicators and not args.shadow_development_mode:
@@ -79,6 +84,11 @@ def main():
         if len(set(extra_hashes)) < 2: raise ValueError('Final extra scoring requires development manifests')
         if sha256(args.source_dir / 'manifest.json') in extra_hashes:
             raise ValueError('Extra development source cannot be reused as an independent test')
+    refinement_hashes = [sha256(path) for path in args.refinement_development_manifest]
+    if args.refinement_indicators and not args.refinement_development_mode:
+        if len(set(refinement_hashes)) < 2: raise ValueError('Final refinement scoring requires development manifests')
+        if sha256(args.source_dir / 'manifest.json') in refinement_hashes:
+            raise ValueError('Refinement development source cannot be reused as an independent test')
     for item in source['files']:
         if Path(item['name']).name != item['name'] or sha256(args.source_dir / item['name']) != item['sha256']:
             raise ValueError('Invalid external source filename or checksum')
@@ -176,6 +186,7 @@ def main():
                                  'payload_key': record.get('payload_key'),
                                  'shadow_indicators': indicators(url) if args.shadow_indicators else None,
                                  'extra_indicators': extra_indicators(url, headers, body) if args.extra_indicators else None,
+                                 'refinement_indicators': refinement_indicators(url, headers, body) if args.refinement_indicators else None,
                                  'features': extract_for_columns(method, url, headers, body, columns)})
             except (KeyError, TypeError, ValueError, AttributeError):
                 rejected['invalid'] += 1
@@ -221,8 +232,12 @@ def main():
     if args.shadow_indicators:
         shadow_flags = np.array([any(r['shadow_indicators'].values()) for r in all_rows], dtype=bool)
         flagged |= shadow_flags
+    extra_flags = None
     if args.extra_indicators:
-        flagged |= np.array([any(r['extra_indicators'].values()) for r in all_rows], dtype=bool)
+        extra_flags = np.array([any(r['extra_indicators'].values()) for r in all_rows], dtype=bool)
+        flagged |= extra_flags
+    if args.refinement_indicators:
+        flagged |= np.array([any(r['refinement_indicators'].values()) for r in all_rows], dtype=bool)
     baseline_flagged = None
     baseline_model_sha256 = None
     if bool(args.compare_candidate_dir) != bool(args.compare_validation_report):
@@ -270,8 +285,12 @@ def main():
             if not args.compare_with_rescue or shadow_flags is None:
                 raise ValueError('Shadow comparison requires the matching rescue comparison and URL indicators')
             baseline_flagged |= shadow_flags
+        if args.compare_with_extra:
+            if not args.compare_with_shadow or extra_flags is None:
+                raise ValueError('Extra comparison requires the matching shadow comparison and body indicators')
+            baseline_flagged |= extra_flags
         baseline_model_sha256 = sha256(compare_path)
-    elif args.compare_with_rescue or args.compare_with_shadow:
+    elif args.compare_with_rescue or args.compare_with_shadow or args.compare_with_extra:
         raise ValueError('Rescue comparison requires a comparison model')
     groups = []
     selectors = [('all', lambda r: True), ('api_like', lambda r: r['api_like']),
@@ -336,6 +355,9 @@ def main():
               'compare_with_shadow': args.compare_with_shadow, 'extra_indicators': args.extra_indicators,
               'extra_code_sha256': sha256(ROOT / 'evaluation/additional_indicators.py') if args.extra_indicators else None,
               'extra_development_mode': args.extra_development_mode, 'extra_development_manifest_hashes': extra_hashes,
+              'compare_with_extra': args.compare_with_extra, 'refinement_indicators': args.refinement_indicators,
+              'refinement_code_sha256': sha256(ROOT / 'evaluation/refinement_indicators.py') if args.refinement_indicators else None,
+              'refinement_development_mode': args.refinement_development_mode, 'refinement_development_manifest_hashes': refinement_hashes,
               'comparison_threshold': float(compare_val['selected']['threshold']) if baseline_flagged is not None else None,
               'groups': groups, 'recorded_by_site': by_site, 'synthetic_by_category': by_category,
               'near_threshold': near_threshold, 'excluded': dict(rejected),

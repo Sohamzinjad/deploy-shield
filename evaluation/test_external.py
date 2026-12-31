@@ -13,10 +13,21 @@ from payload_overlap import payload_key, training_payload_keys
 from shadow_indicators import indicators
 from normalize_microdata import values as microdata_values
 from additional_indicators import indicators as extra_indicators
+from refinement_indicators import indicators as refinement_indicators
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_refinement_indicators_are_bounded_and_body_safe(self):
+        self.assertTrue(refinement_indicators('/?q=userPassword%3A2.5.13.18%3A%3D123', {}, '')['ldap'])
+        self.assertTrue(refinement_indicators('/?q=%5C%5Chost%5Cc%24%5Cpath', {}, '')['windows_share'])
+        self.assertTrue(refinement_indicators('/?q=%7Cset%20%2Fa%2012*3', {}, '')['shell_math'])
+        self.assertTrue(refinement_indicators('/?q=%3C!DOCTYPE%20x%20SYSTEM%20%22%2F%2Fhost%2Fx%22%3E', {}, '')['external_doctype'])
+        self.assertFalse(any(refinement_indicators('/search?q=regular+text', {'cookie': 'userPassword:2.5.13.18:=1'}, '').values()))
+        self.assertFalse(any(refinement_indicators('/', {'content-type': 'application/octet-stream'}, 'userPassword:2.5.13.18:=1').values()))
+        self.assertFalse(any(refinement_indicators('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, 'userPassword:2.5.13.18:=1').values()))
+        self.assertFalse(any(refinement_indicators('/', {'content-type': 'text/plain'}, 'x' * 65536 + 'userPassword:2.5.13.18:=1').values()))
+
     def test_extra_indicators_respect_body_limits_and_content_type(self):
         attack = '{"q":"{{12*34}}"}'
         self.assertTrue(extra_indicators('/', {'content-type': 'application/json'}, attack)['template_arithmetic'])
@@ -206,6 +217,20 @@ class ExternalInputTests(unittest.TestCase):
                                '--extra-development-manifest', second_manifest, '--out', root / 'extra-reused.json')
             self.assertNotEqual(extra_reused.returncode, 0)
             self.assertIn('Extra development source cannot be reused', extra_reused.stderr)
+            final_refine = root / 'refine.json'
+            refined = run(*base_args, '--rescue-development-mode', '--compare-with-rescue', '--shadow-indicators',
+                          '--shadow-development-mode', '--compare-with-shadow', '--extra-indicators',
+                          '--extra-development-mode', '--compare-with-extra', '--refinement-indicators',
+                          '--refinement-development-mode', '--out', final_refine)
+            self.assertEqual(refined.returncode, 0, refined.stderr)
+            result_refine = json.loads(final_refine.read_text())
+            self.assertTrue(result_refine['compare_with_extra'])
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in result_refine['groups']))
+            refine_reused = run(*base_args, '--rescue-development-mode', '--refinement-indicators',
+                                '--refinement-development-manifest', source / 'manifest.json',
+                                '--refinement-development-manifest', second_manifest, '--out', root / 'refine-reused.json')
+            self.assertNotEqual(refine_reused.returncode, 0)
+            self.assertIn('Refinement development source cannot be reused', refine_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
