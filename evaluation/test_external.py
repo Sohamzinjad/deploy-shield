@@ -19,10 +19,22 @@ from additional_indicators import indicators as extra_indicators
 from refinement_indicators import indicators as refinement_indicators
 from lexical_input import request_text
 from structural_indicators import indicators as structural_indicators
+from sqli_indicators import indicators as sqli_indicators
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_sqli_signals_are_bounded_and_exclude_sensitive_inputs(self):
+        attack = "1 union all select 1,2"
+        self.assertTrue(sqli_indicators('/?q=1%20union%20all%20select%201%2C2', {}, '')['union_select'])
+        self.assertTrue(sqli_indicators('/', {'content-type': 'application/json'}, 'select x from information_schema.tables')['system_select'])
+        self.assertTrue(sqli_indicators('/', {'content-type': 'text/plain'}, 'where x=1 and sleep(5)')['conditional_delay'])
+        self.assertFalse(any(sqli_indicators('/', {'cookie': attack}, '').values()))
+        self.assertFalse(any(sqli_indicators('/', {'content-type': 'application/octet-stream'}, attack).values()))
+        self.assertFalse(any(sqli_indicators('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, attack).values()))
+        self.assertFalse(any(sqli_indicators('/', {'content-type': 'text/plain'}, 'x' * 65536 + attack).values()))
+        self.assertFalse(any(sqli_indicators('/?q=select%20your%20favorite%20union', {}, '').values()))
+
     def test_structural_signals_are_bounded_and_exclude_sensitive_inputs(self):
         self.assertTrue(structural_indicators('/?x=%3Cinput%20onfocus%3Dalert(document.cookie)%3E', {}, '')['event_call'])
         self.assertFalse(structural_indicators('/?x=%3Cbutton%20onclick%3Dconfirm(%221%22)%3E', {}, '')['event_call'])
@@ -382,6 +394,14 @@ class ExternalInputTests(unittest.TestCase):
                                 '--structural-development-manifest', second_manifest, '--out', root / 'struct-reused.json')
             self.assertNotEqual(struct_reused.returncode, 0)
             self.assertIn('Structural development source cannot be reused', struct_reused.stderr)
+            sql_args = [*struct_args, '--structural-development-mode', '--sqli-indicators']
+            sql_run = run(*sql_args, '--sqli-development-mode', '--out', root / 'sql-dev.json')
+            self.assertEqual(sql_run.returncode, 0, sql_run.stderr)
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in json.loads((root / 'sql-dev.json').read_text())['groups']))
+            sql_reused = run(*sql_args, '--sqli-development-manifest', source / 'manifest.json',
+                             '--sqli-development-manifest', second_manifest, '--out', root / 'sql-reused.json')
+            self.assertNotEqual(sql_reused.returncode, 0)
+            self.assertIn('SQLi development source cannot be reused', sql_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
