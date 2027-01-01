@@ -20,6 +20,8 @@ from payload_overlap import payload_key, training_payload_keys
 from shadow_indicators import indicators
 from additional_indicators import indicators as extra_indicators
 from refinement_indicators import indicators as refinement_indicators
+from lexical_input import request_text
+from normalize_wamm import values as request_values
 
 
 def request_key(method, url, body):
@@ -68,6 +70,11 @@ def main():
     p.add_argument('--refinement-development-mode', action='store_true')
     p.add_argument('--refinement-development-manifest', type=Path, action='append', default=[])
     p.add_argument('--compare-with-extra', action='store_true', help='Include prior URL/body indicators in comparison')
+    p.add_argument('--compare-with-refinement', action='store_true', help='Include prior refinement indicators in comparison')
+    p.add_argument('--lexical-candidate-dir', type=Path, help='Offline lexical experiment bundle')
+    p.add_argument('--lexical-source-dir', type=Path, help='Original lexical training source for overlap checks')
+    p.add_argument('--lexical-development-mode', action='store_true', help='Report a development-only lexical cutoff sweep')
+    p.add_argument('--lexical-selection-report', type=Path, help='Frozen development-selected lexical cutoff')
     p.add_argument('--development-sweep', action='store_true', help='Inspect thresholds on development data only; never use on a final holdout')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
@@ -108,6 +115,37 @@ def main():
     if bundle.get('split_sha256') != sha256(split_path):
         raise ValueError('Candidate split mismatch')
     columns = model_feature_columns(bundle)
+    if bool(args.lexical_candidate_dir) != bool(args.lexical_source_dir):
+        raise ValueError('Lexical model and original training source are both required')
+    lexical_manifest = None
+    lexical_keys, lexical_values = set(), set()
+    if args.lexical_candidate_dir:
+        lexical_manifest = json.loads((args.lexical_candidate_dir / 'manifest.json').read_text())
+        lex_source_manifest = args.lexical_source_dir / 'manifest.json'
+        lex_model_path = args.lexical_candidate_dir / 'candidate.pkl'
+        if (lexical_manifest['model_sha256'] != sha256(lex_model_path) or
+            lexical_manifest['source_manifest_sha256'] != sha256(lex_source_manifest) or
+            lexical_manifest['base_split_sha256'] != sha256(split_path) or
+            lexical_manifest['dataset_sha256'] != split['dataset_sha256'] or
+            lexical_manifest['input_code_sha256'] != sha256(ROOT / 'evaluation/lexical_input.py') or
+            lexical_manifest['input_dependency_sha256'] != sha256(ROOT / 'evaluation/additional_indicators.py') or
+            lexical_manifest['training_code_sha256'] != sha256(ROOT / 'evaluation/train_lexical_candidate.py')):
+            raise ValueError('Lexical model provenance mismatch')
+        lex_source = json.loads(lex_source_manifest.read_text())
+        lex_rows = []
+        for item in lex_source['files']:
+            path = args.lexical_source_dir / item['name']
+            if path.name != 'independent-http.jsonl' or sha256(path) != item['sha256']:
+                raise ValueError('Invalid lexical training source')
+            lex_rows.extend(json.loads(line) for line in path.read_text().splitlines() if line.strip())
+        lexical_keys = {request_key(r['method'].upper(), target(r['url']), r['body']) for r in lex_rows}
+        lexical_values = training_payload_keys(pd.DataFrame(lex_rows))
+        if args.lexical_development_mode == bool(args.lexical_selection_report):
+            raise ValueError('Choose lexical development mode or a frozen selection report')
+        if args.lexical_development_mode and not args.compare_with_refinement:
+            raise ValueError('Lexical selection requires comparison with the complete prior candidate')
+        if sha256(args.source_dir / 'manifest.json') == lexical_manifest['source_manifest_sha256']:
+            raise ValueError('Lexical training source cannot be evaluated as an independent source')
     dataset = load_dataset(args.dataset)
     training = dataset[dataset['group_id'].isin(split['groups']['train'])]
     count = split.get('model_parameters', {}).get('augment_benign', 0)
@@ -168,6 +206,13 @@ def main():
                 if request_key(method, url, body) in train_keys:
                     rejected['exact_train_overlap'] += 1
                     continue
+                if args.lexical_candidate_dir and request_key(method, url, body) in lexical_keys:
+                    rejected['lexical_exact_train_overlap'] += 1
+                    continue
+                if args.lexical_candidate_dir and any(payload_key(value) in lexical_values for value in request_values({'url': url, 'body': body})):
+                    rejected['lexical_payload_train_overlap'] += 1
+                    rejected['lexical_payload_train_overlap_' + label] += 1
+                    continue
                 if 'payload_key' in record:
                     values = [v for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True) if k == 'q']
                     if len(values) != 1 or payload_key(values[0]) != record['payload_key']:
@@ -187,6 +232,7 @@ def main():
                                  'shadow_indicators': indicators(url) if args.shadow_indicators else None,
                                  'extra_indicators': extra_indicators(url, headers, body) if args.extra_indicators else None,
                                  'refinement_indicators': refinement_indicators(url, headers, body) if args.refinement_indicators else None,
+                                 'lexical_text': request_text(method, url, headers, body) if args.lexical_candidate_dir else None,
                                  'features': extract_for_columns(method, url, headers, body, columns)})
             except (KeyError, TypeError, ValueError, AttributeError):
                 rejected['invalid'] += 1
@@ -236,8 +282,10 @@ def main():
     if args.extra_indicators:
         extra_flags = np.array([any(r['extra_indicators'].values()) for r in all_rows], dtype=bool)
         flagged |= extra_flags
+    refinement_flags = None
     if args.refinement_indicators:
-        flagged |= np.array([any(r['refinement_indicators'].values()) for r in all_rows], dtype=bool)
+        refinement_flags = np.array([any(r['refinement_indicators'].values()) for r in all_rows], dtype=bool)
+        flagged |= refinement_flags
     baseline_flagged = None
     baseline_model_sha256 = None
     if bool(args.compare_candidate_dir) != bool(args.compare_validation_report):
@@ -289,9 +337,39 @@ def main():
             if not args.compare_with_shadow or extra_flags is None:
                 raise ValueError('Extra comparison requires the matching shadow comparison and body indicators')
             baseline_flagged |= extra_flags
+        if args.compare_with_refinement:
+            if not args.compare_with_extra or refinement_flags is None:
+                raise ValueError('Refinement comparison requires the complete prior candidate')
+            baseline_flagged |= refinement_flags
         baseline_model_sha256 = sha256(compare_path)
-    elif args.compare_with_rescue or args.compare_with_shadow or args.compare_with_extra:
+    elif args.compare_with_rescue or args.compare_with_shadow or args.compare_with_extra or args.compare_with_refinement:
         raise ValueError('Rescue comparison requires a comparison model')
+    lexical_scores, lexical_threshold, lexical_baseline_fingerprint = None, None, None
+    if args.lexical_candidate_dir:
+        if baseline_flagged is None or not args.compare_with_refinement:
+            raise ValueError('Lexical scoring requires comparison with the complete prior candidate')
+        fingerprint_data = {'model': sha256(model_path), 'threshold': threshold,
+                            'rescue': rescue_model_sha256, 'rescue_threshold': args.rescue_threshold,
+                            'shadow': sha256(ROOT / 'evaluation/shadow_indicators.py'),
+                            'extra': sha256(ROOT / 'evaluation/additional_indicators.py'),
+                            'refinement': sha256(ROOT / 'evaluation/refinement_indicators.py')}
+        lexical_baseline_fingerprint = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
+        if args.lexical_development_mode:
+            lexical_threshold = 0.99
+        else:
+            lex_selection = json.loads(args.lexical_selection_report.read_text())
+            if (lex_selection.get('lexical_model_sha256') != lexical_manifest['model_sha256'] or
+                lex_selection.get('lexical_training_source_manifest_sha256') != lexical_manifest['source_manifest_sha256'] or
+                lex_selection.get('baseline_fingerprint') != lexical_baseline_fingerprint or
+                sha256(args.source_dir / 'manifest.json') in lex_selection.get('development_source_manifest_hashes', [])):
+                raise ValueError('Lexical selection mismatch or reused development source')
+            lexical_threshold = float(lex_selection['selected']['threshold'])
+            if not 0 <= lexical_threshold <= 1: raise ValueError('Invalid lexical threshold')
+        lex_bundle = joblib.load(args.lexical_candidate_dir / 'candidate.pkl')
+        lex_model = lex_bundle['model']
+        lex_x = lex_bundle['vectorizer'].transform([r['lexical_text'] for r in all_rows])
+        lexical_scores = np.round(lex_model.predict_proba(lex_x)[:, list(lex_model.classes_).index(1)], 4)
+        flagged |= lexical_scores >= lexical_threshold
     groups = []
     selectors = [('all', lambda r: True), ('api_like', lambda r: r['api_like']),
                  ('other', lambda r: not r['api_like'])]
@@ -358,6 +436,11 @@ def main():
               'compare_with_extra': args.compare_with_extra, 'refinement_indicators': args.refinement_indicators,
               'refinement_code_sha256': sha256(ROOT / 'evaluation/refinement_indicators.py') if args.refinement_indicators else None,
               'refinement_development_mode': args.refinement_development_mode, 'refinement_development_manifest_hashes': refinement_hashes,
+              'compare_with_refinement': args.compare_with_refinement,
+              'lexical_model_sha256': lexical_manifest['model_sha256'] if lexical_manifest else None,
+              'lexical_training_source_manifest_sha256': lexical_manifest['source_manifest_sha256'] if lexical_manifest else None,
+              'lexical_baseline_fingerprint': lexical_baseline_fingerprint, 'lexical_threshold': lexical_threshold,
+              'lexical_development_mode': args.lexical_development_mode,
               'comparison_threshold': float(compare_val['selected']['threshold']) if baseline_flagged is not None else None,
               'groups': groups, 'recorded_by_site': by_site, 'synthetic_by_category': by_category,
               'near_threshold': near_threshold, 'excluded': dict(rejected),
@@ -383,6 +466,14 @@ def main():
              'baseline_malicious_flagged': int((baseline_flagged & malicious).sum())}
             for t in np.arange(0.30, 1.001, 0.01)]
         report['limitations'].append('Development sweep uses this source for threshold selection; it is no longer an independent test.')
+    if args.lexical_development_mode:
+        labels = np.array([r['label'] for r in all_rows])
+        report['lexical_development_sweep'] = [
+            {'threshold': round(float(t), 2),
+             'new_benign_flagged': int(((lexical_scores >= round(float(t), 2)) & ~baseline_flagged & (labels == 'benign')).sum()),
+             'new_malicious_flagged': int(((lexical_scores >= round(float(t), 2)) & ~baseline_flagged & (labels == 'malicious')).sum())}
+            for t in np.arange(.50, 1.001, .01)]
+        report['limitations'].append('Lexical sweep uses this source for development, not independent testing.')
     with args.out.open('x') as f: json.dump(report, f, indent=2)
     print(json.dumps(report, indent=2))
 

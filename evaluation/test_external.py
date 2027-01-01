@@ -6,6 +6,9 @@ import unittest
 from pathlib import Path
 
 import pandas as pd
+import joblib
+from sklearn.feature_extraction.text import HashingVectorizer
+from sklearn.linear_model import SGDClassifier
 from evaluate_external import api_like, request_key, target
 from train import sha256
 from normalize_attack_benchmark import parse_request
@@ -14,10 +17,39 @@ from shadow_indicators import indicators
 from normalize_microdata import values as microdata_values
 from additional_indicators import indicators as extra_indicators
 from refinement_indicators import indicators as refinement_indicators
+from lexical_input import request_text
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_lexical_input_excludes_credentials_and_unsupported_bodies(self):
+        text = request_text('GET', '/?q=%253Ctag%253E', {'authorization': 'secret', 'cookie': 'secret'}, '')
+        self.assertNotIn('secret', text)
+        self.assertIn('<tag>', text)
+        self.assertNotIn('payload', request_text('POST', '/', {'content-type': 'application/octet-stream'}, 'payload'))
+        self.assertNotIn('payload', request_text('POST', '/', {'content-type': 'application/json', 'content-encoding': 'gzip'}, 'payload'))
+        self.assertNotIn('payload', request_text('POST', '/', {'content-type': 'text/plain'}, 'x' * 4096 + 'payload'))
+
+    def test_lexical_selector_enforces_paired_benign_constraint(self):
+        code = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reports = []
+            for i in range(2):
+                path = root / f'dev{i}.json'
+                path.write_text(json.dumps({'source_manifest_sha256': f'source{i}', 'lexical_model_sha256': 'model',
+                    'lexical_training_source_manifest_sha256': 'training', 'lexical_baseline_fingerprint': 'baseline',
+                    'lexical_development_mode': True, 'compare_with_refinement': True,
+                    'lexical_development_sweep': [
+                        {'threshold': .8, 'new_benign_flagged': 1, 'new_malicious_flagged': 10},
+                        {'threshold': .9, 'new_benign_flagged': 0, 'new_malicious_flagged': 5},
+                        {'threshold': .95, 'new_benign_flagged': 0, 'new_malicious_flagged': 2}]}))
+                reports.append(path)
+            out = root / 'selected.json'
+            result = subprocess.run([sys.executable, str(code / 'select_lexical_threshold.py'), '--development-report', str(reports[0]),
+                                     '--development-report', str(reports[1]), '--out', str(out)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(out.read_text())['selected']['threshold'], .9)
     def test_refinement_indicators_are_bounded_and_body_safe(self):
         self.assertTrue(refinement_indicators('/?q=userPassword%3A2.5.13.18%3A%3D123', {}, '')['ldap'])
         self.assertTrue(refinement_indicators('/?q=%5C%5Chost%5Cc%24%5Cpath', {}, '')['windows_share'])
@@ -231,6 +263,43 @@ class ExternalInputTests(unittest.TestCase):
                                 '--refinement-development-manifest', second_manifest, '--out', root / 'refine-reused.json')
             self.assertNotEqual(refine_reused.returncode, 0)
             self.assertIn('Refinement development source cannot be reused', refine_reused.stderr)
+            lex_source = root / 'lex-source'
+            lex_source.mkdir()
+            lex_file = lex_source / 'independent-http.jsonl'
+            lex_file.write_text(json.dumps({'method': 'GET', 'url': '/lexical-training-only', 'body': '',
+                                            'headers': {}, 'label': 'malicious'}) + '\n')
+            (lex_source / 'manifest.json').write_text(json.dumps({'files': [{'name': lex_file.name, 'sha256': sha256(lex_file)}]}))
+            lex_dir = root / 'lex-model'
+            lex_dir.mkdir()
+            vec = HashingVectorizer(analyzer='char', ngram_range=(3, 5), n_features=1024, alternate_sign=False)
+            clf = SGDClassifier(loss='log_loss', random_state=42).fit(vec.transform(['benign example', 'danger example']), [0, 1])
+            joblib.dump({'vectorizer': vec, 'model': clf}, lex_dir / 'candidate.pkl')
+            split3 = json.loads((candidate3 / 'splits.json').read_text())
+            lex_manifest = {'model_sha256': sha256(lex_dir / 'candidate.pkl'),
+                            'source_manifest_sha256': sha256(lex_source / 'manifest.json'),
+                            'base_split_sha256': sha256(candidate3 / 'splits.json'), 'dataset_sha256': split3['dataset_sha256'],
+                            'input_code_sha256': sha256(root_code / 'evaluation/lexical_input.py'),
+                            'input_dependency_sha256': sha256(root_code / 'evaluation/additional_indicators.py'),
+                            'training_code_sha256': sha256(root_code / 'evaluation/train_lexical_candidate.py')}
+            (lex_dir / 'manifest.json').write_text(json.dumps(lex_manifest))
+            lex_args = [*base_args, '--rescue-development-mode', '--compare-with-rescue', '--shadow-indicators',
+                        '--shadow-development-mode', '--compare-with-shadow', '--extra-indicators', '--extra-development-mode',
+                        '--compare-with-extra', '--refinement-indicators', '--refinement-development-mode',
+                        '--compare-with-refinement', '--lexical-candidate-dir', lex_dir, '--lexical-source-dir', lex_source]
+            lex_report = root / 'lex-report.json'
+            lex_run = run(*lex_args, '--lexical-development-mode', '--out', lex_report)
+            self.assertEqual(lex_run.returncode, 0, lex_run.stderr)
+            lex_result = json.loads(lex_report.read_text())
+            self.assertTrue(lex_result['lexical_development_sweep'])
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in lex_result['groups']))
+            selection = root / 'lex-selection.json'
+            selection.write_text(json.dumps({'lexical_model_sha256': lex_manifest['model_sha256'],
+                'lexical_training_source_manifest_sha256': lex_manifest['source_manifest_sha256'],
+                'baseline_fingerprint': lex_result['lexical_baseline_fingerprint'],
+                'development_source_manifest_hashes': [sha256(source / 'manifest.json')], 'selected': {'threshold': .9}}))
+            lex_reused = run(*lex_args, '--lexical-selection-report', selection, '--out', root / 'lex-reused.json')
+            self.assertNotEqual(lex_reused.returncode, 0)
+            self.assertIn('reused development source', lex_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
