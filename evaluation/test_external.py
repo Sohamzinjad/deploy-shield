@@ -18,10 +18,21 @@ from normalize_microdata import values as microdata_values
 from additional_indicators import indicators as extra_indicators
 from refinement_indicators import indicators as refinement_indicators
 from lexical_input import request_text
+from structural_indicators import indicators as structural_indicators
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_structural_signals_are_bounded_and_exclude_sensitive_inputs(self):
+        self.assertTrue(structural_indicators('/?x=%3Cinput%20onfocus%3Dalert(document.cookie)%3E', {}, '')['event_call'])
+        self.assertFalse(structural_indicators('/?x=%3Cbutton%20onclick%3Dconfirm(%221%22)%3E', {}, '')['event_call'])
+        self.assertTrue(structural_indicators('/?x=%24%28whoami%7Cxxd%29', {}, '')['command_substitution'])
+        self.assertTrue(structural_indicators('/?x=data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==', {}, '')['embedded_script'])
+        self.assertFalse(any(structural_indicators('/', {'cookie': '<input onfocus=alert(document.cookie)>'}, '').values()))
+        self.assertFalse(any(structural_indicators('/', {'content-type': 'application/octet-stream'}, '<input onfocus=alert(document.cookie)>').values()))
+        self.assertFalse(any(structural_indicators('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, '<input onfocus=alert(document.cookie)>').values()))
+        self.assertFalse(any(structural_indicators('/', {'content-type': 'text/plain'}, 'x' * 65536 + '<input onfocus=alert(document.cookie)>').values()))
+
     def test_lexical_input_excludes_credentials_and_unsupported_bodies(self):
         text = request_text('GET', '/?q=%253Ctag%253E', {'authorization': 'secret', 'cookie': 'secret'}, '')
         self.assertNotIn('secret', text)
@@ -355,6 +366,22 @@ class ExternalInputTests(unittest.TestCase):
             aux_reused = run(*aux_args, '--aux-lexical-selection-report', aux_selection, '--out', root / 'aux-reused.json')
             self.assertNotEqual(aux_reused.returncode, 0)
             self.assertIn('reused development source', aux_reused.stderr)
+            selected_aux = root / 'aux-selection-valid.json'
+            selected_aux.write_text(json.dumps({'aux_model_sha256': aux_manifest['model_sha256'],
+                'aux_training_source_manifest_sha256': aux_manifest['source_manifest_sha256'],
+                'baseline_fingerprint': aux_result['aux_baseline_fingerprint'],
+                'development_source_manifest_hashes': ['unrelated', 'unrelated2'], 'selected': {'threshold': .9}}))
+            struct_args = [*aux_args, '--aux-lexical-selection-report', selected_aux, '--structural-indicators']
+            struct_report = root / 'struct-report.json'
+            struct_run = run(*struct_args, '--structural-development-mode', '--out', struct_report)
+            self.assertEqual(struct_run.returncode, 0, struct_run.stderr)
+            struct_result = json.loads(struct_report.read_text())
+            self.assertTrue(struct_result['structural_indicators'])
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in struct_result['groups']))
+            struct_reused = run(*struct_args, '--structural-development-manifest', source / 'manifest.json',
+                                '--structural-development-manifest', second_manifest, '--out', root / 'struct-reused.json')
+            self.assertNotEqual(struct_reused.returncode, 0)
+            self.assertIn('Structural development source cannot be reused', struct_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()

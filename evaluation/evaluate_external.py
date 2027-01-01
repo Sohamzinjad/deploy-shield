@@ -20,6 +20,7 @@ from payload_overlap import payload_key, training_payload_keys
 from shadow_indicators import indicators
 from additional_indicators import indicators as extra_indicators
 from refinement_indicators import indicators as refinement_indicators
+from structural_indicators import indicators as structural_indicators
 from lexical_input import request_text
 from normalize_wamm import values as request_values
 
@@ -79,11 +80,14 @@ def main():
     p.add_argument('--aux-lexical-source-dir', type=Path, help='Second lexical training source for overlap checks')
     p.add_argument('--aux-lexical-development-mode', action='store_true')
     p.add_argument('--aux-lexical-selection-report', type=Path)
+    p.add_argument('--structural-indicators', action='store_true', help='Apply bounded structural signals offline')
+    p.add_argument('--structural-development-mode', action='store_true')
+    p.add_argument('--structural-development-manifest', type=Path, action='append', default=[])
     p.add_argument('--development-sweep', action='store_true', help='Inspect thresholds on development data only; never use on a final holdout')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     source = json.loads((args.source_dir / 'manifest.json').read_text())
-    if (args.shadow_indicators or args.extra_indicators or args.refinement_indicators) and args.development_sweep:
+    if (args.shadow_indicators or args.extra_indicators or args.refinement_indicators or args.structural_indicators) and args.development_sweep:
         raise ValueError('Primary threshold sweep does not include shadow indicators')
     shadow_hashes = [sha256(path) for path in args.shadow_development_manifest]
     if args.shadow_indicators and not args.shadow_development_mode:
@@ -100,6 +104,11 @@ def main():
         if len(set(refinement_hashes)) < 2: raise ValueError('Final refinement scoring requires development manifests')
         if sha256(args.source_dir / 'manifest.json') in refinement_hashes:
             raise ValueError('Refinement development source cannot be reused as an independent test')
+    structural_hashes = [sha256(path) for path in args.structural_development_manifest]
+    if args.structural_indicators and not args.structural_development_mode:
+        if len(set(structural_hashes)) < 2: raise ValueError('Final structural scoring requires development manifests')
+        if sha256(args.source_dir / 'manifest.json') in structural_hashes:
+            raise ValueError('Structural development source cannot be reused as an independent test')
     for item in source['files']:
         if Path(item['name']).name != item['name'] or sha256(args.source_dir / item['name']) != item['sha256']:
             raise ValueError('Invalid external source filename or checksum')
@@ -270,6 +279,7 @@ def main():
                                  'shadow_indicators': indicators(url) if args.shadow_indicators else None,
                                  'extra_indicators': extra_indicators(url, headers, body) if args.extra_indicators else None,
                                  'refinement_indicators': refinement_indicators(url, headers, body) if args.refinement_indicators else None,
+                                 'structural_indicators': structural_indicators(url, headers, body) if args.structural_indicators else None,
                                  'lexical_text': request_text(method, url, headers, body) if args.lexical_candidate_dir else None,
                                  'features': extract_for_columns(method, url, headers, body, columns)})
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -401,7 +411,7 @@ def main():
                 lex_selection.get('lexical_training_source_manifest_sha256') != lexical_manifest['source_manifest_sha256'] or
                 lex_selection.get('baseline_fingerprint') != lexical_baseline_fingerprint or
                 len(set(lex_development_sources)) < 2 or
-                (not args.aux_lexical_development_mode and sha256(args.source_dir / 'manifest.json') in lex_development_sources)):
+                (not (args.aux_lexical_development_mode or args.structural_development_mode) and sha256(args.source_dir / 'manifest.json') in lex_development_sources)):
                 raise ValueError('Lexical selection mismatch or reused development source')
             lexical_threshold = float(lex_selection['selected']['threshold'])
             if not 0 <= lexical_threshold <= 1: raise ValueError('Invalid lexical threshold')
@@ -426,7 +436,7 @@ def main():
                 aux_selection.get('aux_training_source_manifest_sha256') != aux_manifest['source_manifest_sha256'] or
                 aux_selection.get('baseline_fingerprint') != aux_baseline_fingerprint or
                 len(set(aux_development_sources)) < 2 or
-                sha256(args.source_dir / 'manifest.json') in aux_development_sources):
+                (not args.structural_development_mode and sha256(args.source_dir / 'manifest.json') in aux_development_sources)):
                 raise ValueError('Auxiliary selection mismatch or reused development source')
             aux_threshold = float(aux_selection['selected']['threshold'])
             if not 0 <= aux_threshold <= 1: raise ValueError('Invalid auxiliary threshold')
@@ -434,7 +444,14 @@ def main():
         aux_model = aux_bundle['model']
         aux_x = aux_bundle['vectorizer'].transform([r['lexical_text'] for r in all_rows])
         aux_scores = np.round(aux_model.predict_proba(aux_x)[:, list(aux_model.classes_).index(1)], 4)
-        flagged |= aux_scores >= aux_threshold
+        aux_flags = aux_scores >= aux_threshold
+        flagged |= aux_flags
+        if args.structural_indicators:
+            baseline_flagged |= aux_flags
+    elif args.structural_indicators:
+        raise ValueError('Structural scoring requires the complete prior auxiliary candidate')
+    if args.structural_indicators:
+        flagged |= np.array([any(r['structural_indicators'].values()) for r in all_rows], dtype=bool)
     groups = []
     selectors = [('all', lambda r: True), ('api_like', lambda r: r['api_like']),
                  ('other', lambda r: not r['api_like'])]
@@ -510,6 +527,10 @@ def main():
               'aux_training_source_manifest_sha256': aux_manifest['source_manifest_sha256'] if aux_manifest else None,
               'aux_baseline_fingerprint': aux_baseline_fingerprint, 'aux_threshold': aux_threshold,
               'aux_lexical_development_mode': args.aux_lexical_development_mode,
+              'structural_indicators': args.structural_indicators,
+              'structural_code_sha256': sha256(ROOT / 'evaluation/structural_indicators.py') if args.structural_indicators else None,
+              'structural_development_mode': args.structural_development_mode,
+              'structural_development_manifest_hashes': structural_hashes,
               'comparison_threshold': float(compare_val['selected']['threshold']) if baseline_flagged is not None else None,
               'groups': groups, 'recorded_by_site': by_site, 'synthetic_by_category': by_category,
               'near_threshold': near_threshold, 'excluded': dict(rejected),
