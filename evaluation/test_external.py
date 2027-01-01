@@ -50,6 +50,26 @@ class ExternalInputTests(unittest.TestCase):
                                      '--development-report', str(reports[1]), '--out', str(out)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(out.read_text())['selected']['threshold'], .9)
+
+    def test_aux_selector_rejects_new_benign_flags(self):
+        code = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reports = []
+            for i in range(2):
+                path = root / f'aux{i}.json'
+                path.write_text(json.dumps({'source_manifest_sha256': f'source{i}', 'aux_model_sha256': 'model',
+                    'aux_training_source_manifest_sha256': 'training', 'aux_baseline_fingerprint': 'baseline',
+                    'aux_lexical_development_mode': True, 'aux_development_sweep': [
+                        {'threshold': .8, 'new_benign_flagged': 1, 'new_malicious_flagged': 10},
+                        {'threshold': .9, 'new_benign_flagged': 0, 'new_malicious_flagged': 5},
+                        {'threshold': .95, 'new_benign_flagged': 0, 'new_malicious_flagged': 2}]}))
+                reports.append(path)
+            out = root / 'selected.json'
+            result = subprocess.run([sys.executable, str(code / 'select_aux_threshold.py'), '--development-report', str(reports[0]),
+                                     '--development-report', str(reports[1]), '--out', str(out)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(out.read_text())['selected']['threshold'], .9)
     def test_refinement_indicators_are_bounded_and_body_safe(self):
         self.assertTrue(refinement_indicators('/?q=userPassword%3A2.5.13.18%3A%3D123', {}, '')['ldap'])
         self.assertTrue(refinement_indicators('/?q=%5C%5Chost%5Cc%24%5Cpath', {}, '')['windows_share'])
@@ -278,6 +298,7 @@ class ExternalInputTests(unittest.TestCase):
             lex_manifest = {'model_sha256': sha256(lex_dir / 'candidate.pkl'),
                             'source_manifest_sha256': sha256(lex_source / 'manifest.json'),
                             'base_split_sha256': sha256(candidate3 / 'splits.json'), 'dataset_sha256': split3['dataset_sha256'],
+                            'website_training': split3.get('website_training'),
                             'input_code_sha256': sha256(root_code / 'evaluation/lexical_input.py'),
                             'input_dependency_sha256': sha256(root_code / 'evaluation/additional_indicators.py'),
                             'training_code_sha256': sha256(root_code / 'evaluation/train_lexical_candidate.py')}
@@ -296,10 +317,44 @@ class ExternalInputTests(unittest.TestCase):
             selection.write_text(json.dumps({'lexical_model_sha256': lex_manifest['model_sha256'],
                 'lexical_training_source_manifest_sha256': lex_manifest['source_manifest_sha256'],
                 'baseline_fingerprint': lex_result['lexical_baseline_fingerprint'],
-                'development_source_manifest_hashes': [sha256(source / 'manifest.json')], 'selected': {'threshold': .9}}))
+                'development_source_manifest_hashes': [sha256(source / 'manifest.json'), 'unrelated'], 'selected': {'threshold': .9}}))
             lex_reused = run(*lex_args, '--lexical-selection-report', selection, '--out', root / 'lex-reused.json')
             self.assertNotEqual(lex_reused.returncode, 0)
             self.assertIn('reused development source', lex_reused.stderr)
+            selected_lex = root / 'lex-selection-valid.json'
+            selected_lex.write_text(json.dumps({'lexical_model_sha256': lex_manifest['model_sha256'],
+                'lexical_training_source_manifest_sha256': lex_manifest['source_manifest_sha256'],
+                'baseline_fingerprint': lex_result['lexical_baseline_fingerprint'],
+                'development_source_manifest_hashes': ['unrelated', 'unrelated2'], 'selected': {'threshold': .9}}))
+            aux_source = root / 'aux-source'
+            aux_source.mkdir()
+            aux_file = aux_source / 'independent-http.jsonl'
+            aux_file.write_text(json.dumps({'method': 'GET', 'url': '/auxiliary-training-only', 'body': '',
+                                            'headers': {}, 'label': 'malicious'}) + '\n')
+            (aux_source / 'manifest.json').write_text(json.dumps({'files': [{'name': aux_file.name, 'sha256': sha256(aux_file)}]}))
+            aux_dir = root / 'aux-model'
+            aux_dir.mkdir()
+            joblib.dump({'vectorizer': vec, 'model': clf}, aux_dir / 'candidate.pkl')
+            aux_manifest = {**lex_manifest, 'model_sha256': sha256(aux_dir / 'candidate.pkl'),
+                            'source_manifest_sha256': sha256(aux_source / 'manifest.json'),
+                            'website_training': split3.get('website_training')}
+            (aux_dir / 'manifest.json').write_text(json.dumps(aux_manifest))
+            aux_args = [*lex_args, '--lexical-selection-report', selected_lex, '--aux-lexical-candidate-dir', aux_dir,
+                        '--aux-lexical-source-dir', aux_source]
+            aux_report = root / 'aux-report.json'
+            aux_run = run(*aux_args, '--aux-lexical-development-mode', '--out', aux_report)
+            self.assertEqual(aux_run.returncode, 0, aux_run.stderr)
+            aux_result = json.loads(aux_report.read_text())
+            self.assertTrue(aux_result['aux_development_sweep'])
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in aux_result['groups']))
+            aux_selection = root / 'aux-selection.json'
+            aux_selection.write_text(json.dumps({'aux_model_sha256': aux_manifest['model_sha256'],
+                'aux_training_source_manifest_sha256': aux_manifest['source_manifest_sha256'],
+                'baseline_fingerprint': aux_result['aux_baseline_fingerprint'],
+                'development_source_manifest_hashes': [sha256(source / 'manifest.json'), 'unrelated'], 'selected': {'threshold': .9}}))
+            aux_reused = run(*aux_args, '--aux-lexical-selection-report', aux_selection, '--out', root / 'aux-reused.json')
+            self.assertNotEqual(aux_reused.returncode, 0)
+            self.assertIn('reused development source', aux_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()

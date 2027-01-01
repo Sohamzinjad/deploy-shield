@@ -75,6 +75,10 @@ def main():
     p.add_argument('--lexical-source-dir', type=Path, help='Original lexical training source for overlap checks')
     p.add_argument('--lexical-development-mode', action='store_true', help='Report a development-only lexical cutoff sweep')
     p.add_argument('--lexical-selection-report', type=Path, help='Frozen development-selected lexical cutoff')
+    p.add_argument('--aux-lexical-candidate-dir', type=Path, help='Second offline lexical experiment')
+    p.add_argument('--aux-lexical-source-dir', type=Path, help='Second lexical training source for overlap checks')
+    p.add_argument('--aux-lexical-development-mode', action='store_true')
+    p.add_argument('--aux-lexical-selection-report', type=Path)
     p.add_argument('--development-sweep', action='store_true', help='Inspect thresholds on development data only; never use on a final holdout')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
@@ -127,6 +131,7 @@ def main():
             lexical_manifest['source_manifest_sha256'] != sha256(lex_source_manifest) or
             lexical_manifest['base_split_sha256'] != sha256(split_path) or
             lexical_manifest['dataset_sha256'] != split['dataset_sha256'] or
+            lexical_manifest.get('website_training') != split.get('website_training') or
             lexical_manifest['input_code_sha256'] != sha256(ROOT / 'evaluation/lexical_input.py') or
             lexical_manifest['input_dependency_sha256'] != sha256(ROOT / 'evaluation/additional_indicators.py') or
             lexical_manifest['training_code_sha256'] != sha256(ROOT / 'evaluation/train_lexical_candidate.py')):
@@ -146,6 +151,39 @@ def main():
             raise ValueError('Lexical selection requires comparison with the complete prior candidate')
         if sha256(args.source_dir / 'manifest.json') == lexical_manifest['source_manifest_sha256']:
             raise ValueError('Lexical training source cannot be evaluated as an independent source')
+    if bool(args.aux_lexical_candidate_dir) != bool(args.aux_lexical_source_dir):
+        raise ValueError('Auxiliary lexical model and training source are both required')
+    if not args.aux_lexical_candidate_dir and (args.aux_lexical_development_mode or args.aux_lexical_selection_report):
+        raise ValueError('Auxiliary scoring requires an auxiliary candidate')
+    aux_manifest = None
+    if args.aux_lexical_candidate_dir:
+        if not args.lexical_candidate_dir or not args.lexical_selection_report or args.lexical_development_mode:
+            raise ValueError('Auxiliary scoring requires a frozen prior lexical candidate')
+        if args.aux_lexical_development_mode == bool(args.aux_lexical_selection_report):
+            raise ValueError('Choose auxiliary development mode or a frozen selection report')
+        aux_manifest = json.loads((args.aux_lexical_candidate_dir / 'manifest.json').read_text())
+        aux_source_manifest = args.aux_lexical_source_dir / 'manifest.json'
+        aux_path = args.aux_lexical_candidate_dir / 'candidate.pkl'
+        if (aux_manifest['model_sha256'] != sha256(aux_path) or
+            aux_manifest['source_manifest_sha256'] != sha256(aux_source_manifest) or
+            aux_manifest['base_split_sha256'] != sha256(split_path) or
+            aux_manifest['dataset_sha256'] != split['dataset_sha256'] or
+            aux_manifest.get('website_training') != split.get('website_training') or
+            aux_manifest['input_code_sha256'] != sha256(ROOT / 'evaluation/lexical_input.py') or
+            aux_manifest['input_dependency_sha256'] != sha256(ROOT / 'evaluation/additional_indicators.py') or
+            aux_manifest['training_code_sha256'] != sha256(ROOT / 'evaluation/train_lexical_candidate.py')):
+            raise ValueError('Auxiliary lexical model provenance mismatch')
+        if sha256(args.source_dir / 'manifest.json') == aux_manifest['source_manifest_sha256']:
+            raise ValueError('Auxiliary lexical training source cannot be evaluated')
+        aux_source = json.loads(aux_source_manifest.read_text())
+        aux_rows = []
+        for item in aux_source['files']:
+            path = args.aux_lexical_source_dir / item['name']
+            if path.name != 'independent-http.jsonl' or sha256(path) != item['sha256']:
+                raise ValueError('Invalid auxiliary lexical training source')
+            aux_rows.extend(json.loads(line) for line in path.read_text().splitlines() if line.strip())
+        lexical_keys.update(request_key(r['method'].upper(), target(r['url']), r['body']) for r in aux_rows)
+        lexical_values.update(training_payload_keys(pd.DataFrame(aux_rows)))
     dataset = load_dataset(args.dataset)
     training = dataset[dataset['group_id'].isin(split['groups']['train'])]
     count = split.get('model_parameters', {}).get('augment_benign', 0)
@@ -358,10 +396,12 @@ def main():
             lexical_threshold = 0.99
         else:
             lex_selection = json.loads(args.lexical_selection_report.read_text())
+            lex_development_sources = lex_selection.get('development_source_manifest_hashes', [])
             if (lex_selection.get('lexical_model_sha256') != lexical_manifest['model_sha256'] or
                 lex_selection.get('lexical_training_source_manifest_sha256') != lexical_manifest['source_manifest_sha256'] or
                 lex_selection.get('baseline_fingerprint') != lexical_baseline_fingerprint or
-                sha256(args.source_dir / 'manifest.json') in lex_selection.get('development_source_manifest_hashes', [])):
+                len(set(lex_development_sources)) < 2 or
+                (not args.aux_lexical_development_mode and sha256(args.source_dir / 'manifest.json') in lex_development_sources)):
                 raise ValueError('Lexical selection mismatch or reused development source')
             lexical_threshold = float(lex_selection['selected']['threshold'])
             if not 0 <= lexical_threshold <= 1: raise ValueError('Invalid lexical threshold')
@@ -369,7 +409,32 @@ def main():
         lex_model = lex_bundle['model']
         lex_x = lex_bundle['vectorizer'].transform([r['lexical_text'] for r in all_rows])
         lexical_scores = np.round(lex_model.predict_proba(lex_x)[:, list(lex_model.classes_).index(1)], 4)
-        flagged |= lexical_scores >= lexical_threshold
+        lexical_flags = lexical_scores >= lexical_threshold
+        flagged |= lexical_flags
+    aux_scores, aux_threshold, aux_baseline_fingerprint = None, None, None
+    if args.aux_lexical_candidate_dir:
+        baseline_flagged |= lexical_flags
+        aux_fingerprint_data = {'baseline': lexical_baseline_fingerprint, 'lexical_model': lexical_manifest['model_sha256'],
+                                'lexical_threshold': lexical_threshold}
+        aux_baseline_fingerprint = hashlib.sha256(json.dumps(aux_fingerprint_data, sort_keys=True).encode()).hexdigest()
+        if args.aux_lexical_development_mode:
+            aux_threshold = 0.99
+        else:
+            aux_selection = json.loads(args.aux_lexical_selection_report.read_text())
+            aux_development_sources = aux_selection.get('development_source_manifest_hashes', [])
+            if (aux_selection.get('aux_model_sha256') != aux_manifest['model_sha256'] or
+                aux_selection.get('aux_training_source_manifest_sha256') != aux_manifest['source_manifest_sha256'] or
+                aux_selection.get('baseline_fingerprint') != aux_baseline_fingerprint or
+                len(set(aux_development_sources)) < 2 or
+                sha256(args.source_dir / 'manifest.json') in aux_development_sources):
+                raise ValueError('Auxiliary selection mismatch or reused development source')
+            aux_threshold = float(aux_selection['selected']['threshold'])
+            if not 0 <= aux_threshold <= 1: raise ValueError('Invalid auxiliary threshold')
+        aux_bundle = joblib.load(args.aux_lexical_candidate_dir / 'candidate.pkl')
+        aux_model = aux_bundle['model']
+        aux_x = aux_bundle['vectorizer'].transform([r['lexical_text'] for r in all_rows])
+        aux_scores = np.round(aux_model.predict_proba(aux_x)[:, list(aux_model.classes_).index(1)], 4)
+        flagged |= aux_scores >= aux_threshold
     groups = []
     selectors = [('all', lambda r: True), ('api_like', lambda r: r['api_like']),
                  ('other', lambda r: not r['api_like'])]
@@ -441,6 +506,10 @@ def main():
               'lexical_training_source_manifest_sha256': lexical_manifest['source_manifest_sha256'] if lexical_manifest else None,
               'lexical_baseline_fingerprint': lexical_baseline_fingerprint, 'lexical_threshold': lexical_threshold,
               'lexical_development_mode': args.lexical_development_mode,
+              'aux_model_sha256': aux_manifest['model_sha256'] if aux_manifest else None,
+              'aux_training_source_manifest_sha256': aux_manifest['source_manifest_sha256'] if aux_manifest else None,
+              'aux_baseline_fingerprint': aux_baseline_fingerprint, 'aux_threshold': aux_threshold,
+              'aux_lexical_development_mode': args.aux_lexical_development_mode,
               'comparison_threshold': float(compare_val['selected']['threshold']) if baseline_flagged is not None else None,
               'groups': groups, 'recorded_by_site': by_site, 'synthetic_by_category': by_category,
               'near_threshold': near_threshold, 'excluded': dict(rejected),
@@ -474,6 +543,14 @@ def main():
              'new_malicious_flagged': int(((lexical_scores >= round(float(t), 2)) & ~baseline_flagged & (labels == 'malicious')).sum())}
             for t in np.arange(.50, 1.001, .01)]
         report['limitations'].append('Lexical sweep uses this source for development, not independent testing.')
+    if args.aux_lexical_development_mode:
+        labels = np.array([r['label'] for r in all_rows])
+        report['aux_development_sweep'] = [
+            {'threshold': round(float(t), 2),
+             'new_benign_flagged': int(((aux_scores >= round(float(t), 2)) & ~baseline_flagged & (labels == 'benign')).sum()),
+             'new_malicious_flagged': int(((aux_scores >= round(float(t), 2)) & ~baseline_flagged & (labels == 'malicious')).sum())}
+            for t in np.arange(.50, 1.001, .01)]
+        report['limitations'].append('Auxiliary lexical sweep uses this source for development, not independent testing.')
     with args.out.open('x') as f: json.dump(report, f, indent=2)
     print(json.dumps(report, indent=2))
 

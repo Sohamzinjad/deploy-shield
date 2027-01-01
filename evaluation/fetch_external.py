@@ -23,6 +23,7 @@ WEBSITE_SETS = {
     'fresh-test-7': ('colourpop', 'coupang', 'coursera', 'crocs', 'dailymotion_al', 'daraz'),
     'fresh-test-8': ('davidjones', 'decathlon_hl', 'deliveroo_ni', 'dermstore', 'derspiegel', 'desertcar'),
     'fresh-test-9': ('desigual_hl', 'dietdoctor_mu', 'dogpile', 'dropbox_al', 'duckduckgo', 'duckyou'),
+    'fresh-test-10': ('ebay', 'ecosia', 'epicgamesstore', 'epicurious', 'etsy', 'euronews'),
 }
 WAF_REVISION = '674f8bdcfc2d177beaf323cb80d3d889baaff063'
 WAF_URL = f'https://huggingface.co/datasets/netgoat-ai/WAF-Bench/resolve/{WAF_REVISION}/test.jsonl'
