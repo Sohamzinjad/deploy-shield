@@ -21,10 +21,21 @@ from lexical_input import request_text
 from structural_indicators import indicators as structural_indicators
 from sqli_indicators import indicators as sqli_indicators
 from boolean_sqli_indicators import indicators as boolean_sqli_indicators
+from numeric_sqli_indicators import indicators as numeric_sqli_indicators
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_numeric_sqli_signal_respects_text_boundaries(self):
+        attack = "false or 42=42 --"
+        self.assertTrue(numeric_sqli_indicators('/?q=false%20or%2042%3D42%20--', {}, '')['numeric_tautology'])
+        self.assertTrue(numeric_sqli_indicators('/', {'content-type': 'text/plain'}, attack)['numeric_tautology'])
+        self.assertFalse(any(numeric_sqli_indicators('/', {'cookie': attack}, '').values()))
+        self.assertFalse(any(numeric_sqli_indicators('/', {'content-type': 'application/octet-stream'}, attack).values()))
+        self.assertFalse(any(numeric_sqli_indicators('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, attack).values()))
+        self.assertFalse(any(numeric_sqli_indicators('/', {'content-type': 'text/plain'}, 'x' * 65536 + attack).values()))
+        self.assertFalse(any(numeric_sqli_indicators('/?q=false%20or%2042%3D43%20--', {}, '').values()))
+
     def test_boolean_sqli_signals_bound_content_and_exclude_headers(self):
         attack = "x' or 'abc'='abc"
         self.assertTrue(boolean_sqli_indicators('/?q=x%27%20or%20%27abc%27%3D%27abc', {}, '')['quoted_tautology'])
@@ -421,6 +432,14 @@ class ExternalInputTests(unittest.TestCase):
                               '--boolean-sqli-development-manifest', second_manifest, '--out', root / 'bool-reused.json')
             self.assertNotEqual(bool_reused.returncode, 0)
             self.assertIn('Boolean SQLi development source cannot be reused', bool_reused.stderr)
+            numeric_args = [*bool_args, '--boolean-sqli-development-mode', '--numeric-sqli-indicators']
+            numeric_run = run(*numeric_args, '--numeric-sqli-development-mode', '--out', root / 'numeric-dev.json')
+            self.assertEqual(numeric_run.returncode, 0, numeric_run.stderr)
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in json.loads((root / 'numeric-dev.json').read_text())['groups']))
+            numeric_reused = run(*numeric_args, '--numeric-sqli-development-manifest', source / 'manifest.json',
+                                 '--numeric-sqli-development-manifest', second_manifest, '--out', root / 'numeric-reused.json')
+            self.assertNotEqual(numeric_reused.returncode, 0)
+            self.assertIn('Numeric SQLi development source cannot be reused', numeric_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()

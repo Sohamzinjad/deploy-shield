@@ -29,8 +29,8 @@ DeployShield is a lightweight application deployment gateway with an integrated 
          [ IF MALICIOUS ]                     [ IF BENIGN ]
                  │                                   │
                  ▼                                   ▼
-     Respond 403 Forbidden                 Forward request to
-     & Log to API Server                   Target Container
+     Observe: log & forward               Forward request to
+     Enforce: 403 & log                    Target Container
                                                      │
                                                      ▼
                                            ┌───────────────────┐
@@ -62,28 +62,9 @@ DeployShield uses **Path Prefix Routing** (`/apps/:appId/*`) instead of Subdomai
 
 ---
 
-## Fail-Closed Behaviour (Security Design Decision)
+## Classifier outage behavior
 
-When the `ml-service` classifier is unreachable (network failure, container restart, OOM kill), the gateway **fails closed**: it returns `HTTP 503` and **does not forward the request** to the target application.
-
-```
-ml-service unavailable
-        │
-        ▼
-Gateway → 503 Service Unavailable
-         (request dropped, not forwarded)
-```
-
-### Why fail-closed rather than fail-open?
-
-| Behaviour | Effect on availability | Effect on security |
-|-----------|----------------------|-------------------|
-| **Fail-closed** (chosen) | Requests blocked while ML is down | Attacks are never let through unscreened |
-| Fail-open | Uninterrupted service | Every request passes during an outage — including attacks |
-
-For a security gateway, a brief availability impact is acceptable. Silently bypassing the WAF during an outage is not. This mirrors the posture of established inline security appliances (e.g., ModSecurity in `SecRuleEngine On` mode).
-
-**Implication for operations**: `ml-service` must be treated as a critical dependency. Health-check it separately (Docker `HEALTHCHECK`, or an uptime monitor) and alert on restarts.
+`ML_MODE=observe` is the default. If the classifier is unavailable or times out, the gateway logs an `[ML ALERT]` and forwards the request. These are local logs; external alerting must be configured separately. In explicitly configured `ML_MODE=enforce`, classifier failure returns HTTP 503. Observation mode also logs would-block classifications without blocking the request. See the root README for current configuration and limits.
 
 ---
 
