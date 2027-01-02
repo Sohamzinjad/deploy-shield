@@ -30,10 +30,23 @@ from sqli_order_probe import indicators as sqli_order_probe
 from sqli_having_probe import indicators as sqli_having_probe
 from sqli_case_probe import indicators as sqli_case_probe
 from sqli_comment_probe import indicators as sqli_comment_probe
+from sqli_function_probe import indicators as sqli_function_probe
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_function_probe_bounds_and_field_separation(self):
+        attack = "' UNION ALL SELECT CHAR(113)"
+        blob = 'and 1=like(char(1),upper(hex(randomblob(9))))'
+        self.assertTrue(sqli_function_probe('/?q=%27+union+all+select+char%28113%29', {}, '')['union_char'])
+        self.assertTrue(sqli_function_probe('/', {'content-type': 'text/plain'}, blob)['blob_expression'])
+        self.assertFalse(any(sqli_function_probe('/', {'cookie': attack}, '').values()))
+        self.assertFalse(any(sqli_function_probe('/', {'content-type': 'application/octet-stream'}, attack).values()))
+        self.assertFalse(any(sqli_function_probe('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, attack).values()))
+        self.assertFalse(any(sqli_function_probe('/', {'content-type': 'text/plain'}, 'x' * 65536 + attack).values()))
+        self.assertFalse(any(sqli_function_probe('/?q=and', {'content-type': 'text/plain'}, 'like(char(1),upper(hex(randomblob(9))))').values()))
+        self.assertFalse(any(sqli_function_probe('/?q=select+char', {}, '').values()))
+
     def test_comment_probe_respects_input_bounds(self):
         attack = "') AND 12=34--"
         self.assertTrue(sqli_comment_probe('/?q=%27%29+AND+12%3D34--', {}, '')['comment_comparison'])
@@ -599,6 +612,14 @@ class ExternalInputTests(unittest.TestCase):
                                  '--sqli-comment-probe-development-manifest', second_manifest, '--out', root / 'comment-reused.json')
             self.assertNotEqual(comment_reused.returncode, 0)
             self.assertIn('Comment probe development source cannot be reused', comment_reused.stderr)
+            function_args = [*comment_args, '--sqli-comment-probe-development-mode', '--sqli-function-probe']
+            function_run = run(*function_args, '--sqli-function-probe-development-mode', '--out', root / 'function-dev.json')
+            self.assertEqual(function_run.returncode, 0, function_run.stderr)
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in json.loads((root / 'function-dev.json').read_text())['groups']))
+            function_reused = run(*function_args, '--sqli-function-probe-development-manifest', source / 'manifest.json',
+                                  '--sqli-function-probe-development-manifest', second_manifest, '--out', root / 'function-reused.json')
+            self.assertNotEqual(function_reused.returncode, 0)
+            self.assertIn('Function probe development source cannot be reused', function_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
