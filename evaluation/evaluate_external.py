@@ -22,6 +22,7 @@ from additional_indicators import indicators as extra_indicators
 from refinement_indicators import indicators as refinement_indicators
 from structural_indicators import indicators as structural_indicators
 from sqli_indicators import indicators as sqli_indicators
+from boolean_sqli_indicators import indicators as boolean_sqli_indicators
 from lexical_input import request_text
 from normalize_wamm import values as request_values
 
@@ -87,11 +88,14 @@ def main():
     p.add_argument('--sqli-indicators', action='store_true')
     p.add_argument('--sqli-development-mode', action='store_true')
     p.add_argument('--sqli-development-manifest', type=Path, action='append', default=[])
+    p.add_argument('--boolean-sqli-indicators', action='store_true')
+    p.add_argument('--boolean-sqli-development-mode', action='store_true')
+    p.add_argument('--boolean-sqli-development-manifest', type=Path, action='append', default=[])
     p.add_argument('--development-sweep', action='store_true', help='Inspect thresholds on development data only; never use on a final holdout')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     source = json.loads((args.source_dir / 'manifest.json').read_text())
-    if (args.shadow_indicators or args.extra_indicators or args.refinement_indicators or args.structural_indicators or args.sqli_indicators) and args.development_sweep:
+    if (args.shadow_indicators or args.extra_indicators or args.refinement_indicators or args.structural_indicators or args.sqli_indicators or args.boolean_sqli_indicators) and args.development_sweep:
         raise ValueError('Primary threshold sweep does not include shadow indicators')
     shadow_hashes = [sha256(path) for path in args.shadow_development_manifest]
     if args.shadow_indicators and not args.shadow_development_mode:
@@ -121,6 +125,13 @@ def main():
             if len(set(sqli_hashes)) < 2: raise ValueError('Final SQLi scoring requires development manifests')
             if sha256(args.source_dir / 'manifest.json') in sqli_hashes:
                 raise ValueError('SQLi development source cannot be reused as an independent test')
+    boolean_hashes = [sha256(path) for path in args.boolean_sqli_development_manifest]
+    if args.boolean_sqli_indicators:
+        if not args.sqli_indicators: raise ValueError('Boolean SQLi scoring requires the prior SQLi baseline')
+        if not args.boolean_sqli_development_mode:
+            if len(set(boolean_hashes)) < 2: raise ValueError('Final Boolean SQLi scoring requires development manifests')
+            if sha256(args.source_dir / 'manifest.json') in boolean_hashes:
+                raise ValueError('Boolean SQLi development source cannot be reused as an independent test')
     for item in source['files']:
         if Path(item['name']).name != item['name'] or sha256(args.source_dir / item['name']) != item['sha256']:
             raise ValueError('Invalid external source filename or checksum')
@@ -293,6 +304,7 @@ def main():
                                  'refinement_indicators': refinement_indicators(url, headers, body) if args.refinement_indicators else None,
                                  'structural_indicators': structural_indicators(url, headers, body) if args.structural_indicators else None,
                                  'sqli_indicators': sqli_indicators(url, headers, body) if args.sqli_indicators else None,
+                                 'boolean_sqli_indicators': boolean_sqli_indicators(url, headers, body) if args.boolean_sqli_indicators else None,
                                  'lexical_text': request_text(method, url, headers, body) if args.lexical_candidate_dir else None,
                                  'features': extract_for_columns(method, url, headers, body, columns)})
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -468,6 +480,9 @@ def main():
     if args.sqli_indicators:
         baseline_flagged = flagged.copy()
         flagged |= np.array([any(r['sqli_indicators'].values()) for r in all_rows], dtype=bool)
+    if args.boolean_sqli_indicators:
+        baseline_flagged = flagged.copy()
+        flagged |= np.array([any(r['boolean_sqli_indicators'].values()) for r in all_rows], dtype=bool)
     groups = []
     selectors = [('all', lambda r: True), ('api_like', lambda r: r['api_like']),
                  ('other', lambda r: not r['api_like'])]
@@ -551,6 +566,10 @@ def main():
               'sqli_code_sha256': sha256(ROOT / 'evaluation/sqli_indicators.py') if args.sqli_indicators else None,
               'sqli_development_mode': args.sqli_development_mode,
               'sqli_development_manifest_hashes': sqli_hashes,
+              'boolean_sqli_indicators': args.boolean_sqli_indicators,
+              'boolean_sqli_code_sha256': sha256(ROOT / 'evaluation/boolean_sqli_indicators.py') if args.boolean_sqli_indicators else None,
+              'boolean_sqli_development_mode': args.boolean_sqli_development_mode,
+              'boolean_sqli_development_manifest_hashes': boolean_hashes,
               'comparison_threshold': float(compare_val['selected']['threshold']) if baseline_flagged is not None else None,
               'groups': groups, 'recorded_by_site': by_site, 'synthetic_by_category': by_category,
               'near_threshold': near_threshold, 'excluded': dict(rejected),

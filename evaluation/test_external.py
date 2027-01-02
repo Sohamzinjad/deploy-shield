@@ -20,10 +20,21 @@ from refinement_indicators import indicators as refinement_indicators
 from lexical_input import request_text
 from structural_indicators import indicators as structural_indicators
 from sqli_indicators import indicators as sqli_indicators
+from boolean_sqli_indicators import indicators as boolean_sqli_indicators
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_boolean_sqli_signals_bound_content_and_exclude_headers(self):
+        attack = "x' or 'abc'='abc"
+        self.assertTrue(boolean_sqli_indicators('/?q=x%27%20or%20%27abc%27%3D%27abc', {}, '')['quoted_tautology'])
+        self.assertTrue(boolean_sqli_indicators('/', {'content-type': 'text/plain'}, attack)['quoted_tautology'])
+        self.assertFalse(any(boolean_sqli_indicators('/', {'cookie': attack}, '').values()))
+        self.assertFalse(any(boolean_sqli_indicators('/', {'content-type': 'application/octet-stream'}, attack).values()))
+        self.assertFalse(any(boolean_sqli_indicators('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, attack).values()))
+        self.assertFalse(any(boolean_sqli_indicators('/', {'content-type': 'text/plain'}, 'x' * 65536 + attack).values()))
+        self.assertFalse(any(boolean_sqli_indicators("/?q=x' or 'abc'='different", {}, '').values()))
+
     def test_sqli_signals_are_bounded_and_exclude_sensitive_inputs(self):
         attack = "1 union all select 1,2"
         self.assertTrue(sqli_indicators('/?q=1%20union%20all%20select%201%2C2', {}, '')['union_select'])
@@ -402,6 +413,14 @@ class ExternalInputTests(unittest.TestCase):
                              '--sqli-development-manifest', second_manifest, '--out', root / 'sql-reused.json')
             self.assertNotEqual(sql_reused.returncode, 0)
             self.assertIn('SQLi development source cannot be reused', sql_reused.stderr)
+            bool_args = [*sql_args, '--sqli-development-mode', '--boolean-sqli-indicators']
+            bool_run = run(*bool_args, '--boolean-sqli-development-mode', '--out', root / 'bool-dev.json')
+            self.assertEqual(bool_run.returncode, 0, bool_run.stderr)
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in json.loads((root / 'bool-dev.json').read_text())['groups']))
+            bool_reused = run(*bool_args, '--boolean-sqli-development-manifest', source / 'manifest.json',
+                              '--boolean-sqli-development-manifest', second_manifest, '--out', root / 'bool-reused.json')
+            self.assertNotEqual(bool_reused.returncode, 0)
+            self.assertIn('Boolean SQLi development source cannot be reused', bool_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()

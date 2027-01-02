@@ -25,6 +25,7 @@ WEBSITE_SETS = {
     'fresh-test-9': ('desigual_hl', 'dietdoctor_mu', 'dogpile', 'dropbox_al', 'duckduckgo', 'duckyou'),
     'fresh-test-10': ('ebay', 'ecosia', 'epicgamesstore', 'epicurious', 'etsy', 'euronews'),
     'fresh-test-11': ('elcorteingle_s', 'ellesse', 'el_tiempo', 'eluniversal', 'expedia', 'extrastores'),
+    'fresh-test-14': ('glossier', 'gmarket_hl', 'godaddy_hl', 'gog_al', 'googleflights', 'grailed_az'),
     'fresh-test-13': ('gamestop', 'gap_hl', 'gardengoodsdirect_mu', 'gardenoflife_mu', 'gearbest_ni', 'ghost'),
     'fresh-test-12': ('falabella', 'farfetch_az', 'farmgirlflowers_al', 'figma', 'fishpond', 'flannels_az'),
 }
