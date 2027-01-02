@@ -33,6 +33,7 @@ from sqli_having_probe import indicators as sqli_having_probe
 from sqli_case_probe import indicators as sqli_case_probe
 from sqli_comment_probe import indicators as sqli_comment_probe
 from sqli_function_probe import indicators as sqli_function_probe
+from sqli_path_probe import indicators as sqli_path_probe
 from lexical_input import request_text
 from normalize_wamm import values as request_values
 
@@ -138,11 +139,14 @@ def main():
     p.add_argument('--sqli-function-probe', action='store_true')
     p.add_argument('--sqli-function-probe-development-mode', action='store_true')
     p.add_argument('--sqli-function-probe-development-manifest', type=Path, action='append', default=[])
+    p.add_argument('--sqli-path-probe', action='store_true')
+    p.add_argument('--sqli-path-probe-development-mode', action='store_true')
+    p.add_argument('--sqli-path-probe-development-manifest', type=Path, action='append', default=[])
     p.add_argument('--development-sweep', action='store_true', help='Inspect thresholds on development data only; never use on a final holdout')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     source = json.loads((args.source_dir / 'manifest.json').read_text())
-    if (args.shadow_indicators or args.extra_indicators or args.refinement_indicators or args.structural_indicators or args.sqli_indicators or args.boolean_sqli_indicators or args.numeric_sqli_indicators or args.sqli_probe_indicators or args.sqli_boolean_probe or args.sqli_quote_probe or args.sqli_control_probe or args.sqli_order_probe or args.sqli_having_probe or args.sqli_case_probe or args.sqli_comment_probe or args.sqli_function_probe) and args.development_sweep:
+    if (args.shadow_indicators or args.extra_indicators or args.refinement_indicators or args.structural_indicators or args.sqli_indicators or args.boolean_sqli_indicators or args.numeric_sqli_indicators or args.sqli_probe_indicators or args.sqli_boolean_probe or args.sqli_quote_probe or args.sqli_control_probe or args.sqli_order_probe or args.sqli_having_probe or args.sqli_case_probe or args.sqli_comment_probe or args.sqli_function_probe or args.sqli_path_probe) and args.development_sweep:
         raise ValueError('Primary threshold sweep does not include shadow indicators')
     shadow_hashes = [sha256(path) for path in args.shadow_development_manifest]
     if args.shadow_indicators and not args.shadow_development_mode:
@@ -249,6 +253,13 @@ def main():
             if len(set(function_hashes)) < 2: raise ValueError('Final function probe scoring requires development manifests')
             if sha256(args.source_dir / 'manifest.json') in function_hashes:
                 raise ValueError('Function probe development source cannot be reused as an independent test')
+    path_hashes = [sha256(path) for path in args.sqli_path_probe_development_manifest]
+    if args.sqli_path_probe:
+        if not args.sqli_function_probe: raise ValueError('Path probe scoring requires the prior function probe baseline')
+        if not args.sqli_path_probe_development_mode:
+            if len(set(path_hashes)) < 2: raise ValueError('Final path probe scoring requires development manifests')
+            if sha256(args.source_dir / 'manifest.json') in path_hashes:
+                raise ValueError('Path probe development source cannot be reused as an independent test')
     for item in source['files']:
         if Path(item['name']).name != item['name'] or sha256(args.source_dir / item['name']) != item['sha256']:
             raise ValueError('Invalid external source filename or checksum')
@@ -432,6 +443,7 @@ def main():
                                  'sqli_case_probe': sqli_case_probe(url, headers, body) if args.sqli_case_probe else None,
                                  'sqli_comment_probe': sqli_comment_probe(url, headers, body) if args.sqli_comment_probe else None,
                                  'sqli_function_probe': sqli_function_probe(url, headers, body) if args.sqli_function_probe else None,
+                                 'sqli_path_probe': sqli_path_probe(url, headers, body) if args.sqli_path_probe else None,
                                  'lexical_text': request_text(method, url, headers, body) if args.lexical_candidate_dir else None,
                                  'features': extract_for_columns(method, url, headers, body, columns)})
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -640,6 +652,9 @@ def main():
     if args.sqli_function_probe:
         baseline_flagged = flagged.copy()
         flagged |= np.array([any(r['sqli_function_probe'].values()) for r in all_rows], dtype=bool)
+    if args.sqli_path_probe:
+        baseline_flagged = flagged.copy()
+        flagged |= np.array([any(r['sqli_path_probe'].values()) for r in all_rows], dtype=bool)
     groups = []
     selectors = [('all', lambda r: True), ('api_like', lambda r: r['api_like']),
                  ('other', lambda r: not r['api_like'])]
@@ -771,6 +786,10 @@ def main():
               'sqli_function_probe_code_sha256': sha256(ROOT / 'evaluation/sqli_function_probe.py') if args.sqli_function_probe else None,
               'sqli_function_probe_development_mode': args.sqli_function_probe_development_mode,
               'sqli_function_probe_development_manifest_hashes': function_hashes,
+              'sqli_path_probe': args.sqli_path_probe,
+              'sqli_path_probe_code_sha256': sha256(ROOT / 'evaluation/sqli_path_probe.py') if args.sqli_path_probe else None,
+              'sqli_path_probe_development_mode': args.sqli_path_probe_development_mode,
+              'sqli_path_probe_development_manifest_hashes': path_hashes,
               'comparison_threshold': float(compare_val['selected']['threshold']) if baseline_flagged is not None else None,
               'groups': groups, 'recorded_by_site': by_site, 'synthetic_by_category': by_category,
               'near_threshold': near_threshold, 'excluded': dict(rejected),

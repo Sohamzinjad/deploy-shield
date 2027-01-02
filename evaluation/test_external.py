@@ -31,10 +31,20 @@ from sqli_having_probe import indicators as sqli_having_probe
 from sqli_case_probe import indicators as sqli_case_probe
 from sqli_comment_probe import indicators as sqli_comment_probe
 from sqli_function_probe import indicators as sqli_function_probe
+from sqli_path_probe import indicators as sqli_path_probe
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_path_probe_only_inspects_bounded_path(self):
+        attack = "/books/v1/) or ('x'='x"
+        self.assertTrue(sqli_path_probe(attack, {}, '')['quoted_path_boolean'])
+        self.assertTrue(sqli_path_probe('/books/v1/%29%20or%20%28%27x%27%3D%27x', {}, '')['quoted_path_boolean'])
+        self.assertFalse(any(sqli_path_probe('/books?q=' + attack, {}, '').values()))
+        self.assertFalse(any(sqli_path_probe('/', {'cookie': attack}, attack).values()))
+        self.assertFalse(any(sqli_path_probe('/' + 'x' * 8192 + attack, {}, '').values()))
+        self.assertFalse(any(sqli_path_probe("/books/) or ('x'='y", {}, '').values()))
+
     def test_function_probe_bounds_and_field_separation(self):
         attack = "' UNION ALL SELECT CHAR(113)"
         blob = 'and 1=like(char(1),upper(hex(randomblob(9))))'
@@ -620,6 +630,14 @@ class ExternalInputTests(unittest.TestCase):
                                   '--sqli-function-probe-development-manifest', second_manifest, '--out', root / 'function-reused.json')
             self.assertNotEqual(function_reused.returncode, 0)
             self.assertIn('Function probe development source cannot be reused', function_reused.stderr)
+            path_args = [*function_args, '--sqli-function-probe-development-mode', '--sqli-path-probe']
+            path_run = run(*path_args, '--sqli-path-probe-development-mode', '--out', root / 'path-dev.json')
+            self.assertEqual(path_run.returncode, 0, path_run.stderr)
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in json.loads((root / 'path-dev.json').read_text())['groups']))
+            path_reused = run(*path_args, '--sqli-path-probe-development-manifest', source / 'manifest.json',
+                              '--sqli-path-probe-development-manifest', second_manifest, '--out', root / 'path-reused.json')
+            self.assertNotEqual(path_reused.returncode, 0)
+            self.assertIn('Path probe development source cannot be reused', path_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
