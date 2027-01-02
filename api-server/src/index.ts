@@ -25,6 +25,15 @@ app.get('/health', (req: Request, res: Response) => {
   res.json({ service: 'api-server', status: 'ok' });
 });
 
+app.get('/health/ready', async (_req: Request, res: Response) => {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ status: 'ready' });
+  } catch {
+    res.status(503).json({ status: 'database_unreachable' });
+  }
+});
+
 // -------------------- Apps --------------------
 // List all apps
 app.get('/api/apps', async (req: Request, res: Response) => {

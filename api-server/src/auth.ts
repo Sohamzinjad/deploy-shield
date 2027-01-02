@@ -49,6 +49,7 @@ export function authenticateToken(req: AuthenticatedRequest, res: Response, next
   const path = req.path;
   const isAuthOrHealth =
     path === '/health' ||
+    path === '/health/ready' ||
     path === '/login' ||
     path === '/api/login' ||
     path === '/logout' ||
