@@ -27,10 +27,21 @@ from sqli_boolean_probe import indicators as sqli_boolean_probe
 from sqli_quote_probe import indicators as sqli_quote_probe
 from sqli_control_probe import indicators as sqli_control_probe
 from sqli_order_probe import indicators as sqli_order_probe
+from sqli_having_probe import indicators as sqli_having_probe
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_having_probe_respects_input_bounds(self):
+        attack = "group by t.x having 1=1"
+        self.assertTrue(sqli_having_probe('/?q=group+by+t.x+having+1%3D1', {}, '')['qualified_having'])
+        self.assertTrue(sqli_having_probe('/', {'content-type': 'application/x-www-form-urlencoded'}, 'q=group+by+t.x+having+1%3D1')['qualified_having'])
+        self.assertFalse(any(sqli_having_probe('/', {'cookie': attack}, '').values()))
+        self.assertFalse(any(sqli_having_probe('/', {'content-type': 'application/octet-stream'}, attack).values()))
+        self.assertFalse(any(sqli_having_probe('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, attack).values()))
+        self.assertFalse(any(sqli_having_probe('/', {'content-type': 'text/plain'}, 'x' * 65536 + attack).values()))
+        self.assertFalse(any(sqli_having_probe('/?q=group+by+t.x+having+1%3D2', {}, '').values()))
+
     def test_order_probe_respects_input_bounds(self):
         attack = "' order by 1,2"
         self.assertTrue(sqli_order_probe('/?q=%27+order+by+1%2C2', {}, '')['ordering'])
@@ -253,6 +264,10 @@ class ExternalInputTests(unittest.TestCase):
         self.assertEqual(request_key('GET', '/x', ''), request_key('GET', '/x', ''))
         self.assertNotEqual(request_key('GET', '/x', ''), request_key('POST', '/x', ''))
         self.assertTrue(api_like('/api/items', {}))
+        self.assertTrue(api_like('/wp-json/wp/v2/posts', {}))
+        self.assertTrue(api_like('/wp-json', {}))
+        self.assertTrue(api_like('/xmlrpc.php', {}))
+        self.assertTrue(api_like('/wp-admin/admin-ajax.php', {}))
         self.assertTrue(api_like('/other', {'Content-Type': 'application/json'}))
         self.assertFalse(api_like('/about', {}))
 
@@ -536,6 +551,14 @@ class ExternalInputTests(unittest.TestCase):
                                '--sqli-order-probe-development-manifest', second_manifest, '--out', root / 'order-reused.json')
             self.assertNotEqual(order_reused.returncode, 0)
             self.assertIn('Order probe development source cannot be reused', order_reused.stderr)
+            having_args = [*order_args, '--sqli-order-probe-development-mode', '--sqli-having-probe']
+            having_run = run(*having_args, '--sqli-having-probe-development-mode', '--out', root / 'having-dev.json')
+            self.assertEqual(having_run.returncode, 0, having_run.stderr)
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in json.loads((root / 'having-dev.json').read_text())['groups']))
+            having_reused = run(*having_args, '--sqli-having-probe-development-manifest', source / 'manifest.json',
+                                '--sqli-having-probe-development-manifest', second_manifest, '--out', root / 'having-reused.json')
+            self.assertNotEqual(having_reused.returncode, 0)
+            self.assertIn('Having probe development source cannot be reused', having_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
