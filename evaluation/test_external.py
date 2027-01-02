@@ -26,10 +26,21 @@ from sqli_probe_indicators import indicators as sqli_probe_indicators
 from sqli_boolean_probe import indicators as sqli_boolean_probe
 from sqli_quote_probe import indicators as sqli_quote_probe
 from sqli_control_probe import indicators as sqli_control_probe
+from sqli_order_probe import indicators as sqli_order_probe
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_order_probe_respects_input_bounds(self):
+        attack = "' order by 1,2"
+        self.assertTrue(sqli_order_probe('/?q=%27+order+by+1%2C2', {}, '')['ordering'])
+        self.assertTrue(sqli_order_probe('/', {'content-type': 'application/x-www-form-urlencoded'}, 'q=%27+group+by+t.x+having+1%3D%271')['grouping'])
+        self.assertFalse(any(sqli_order_probe('/', {'cookie': attack}, '').values()))
+        self.assertFalse(any(sqli_order_probe('/', {'content-type': 'application/octet-stream'}, attack).values()))
+        self.assertFalse(any(sqli_order_probe('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, attack).values()))
+        self.assertFalse(any(sqli_order_probe('/', {'content-type': 'text/plain'}, 'x' * 65536 + attack).values()))
+        self.assertFalse(any(sqli_order_probe('/?q=order+by+1%2C2', {}, '').values()))
+
     def test_control_probe_respects_input_bounds(self):
         attack = "if(1=1) select 7 else drop function f"
         self.assertTrue(sqli_control_probe('/?q=if%281%3D1%29+select+7+else+drop+function+f', {}, '')['control_flow'])
@@ -517,6 +528,14 @@ class ExternalInputTests(unittest.TestCase):
                                  '--sqli-control-probe-development-manifest', second_manifest, '--out', root / 'control-reused.json')
             self.assertNotEqual(control_reused.returncode, 0)
             self.assertIn('Control probe development source cannot be reused', control_reused.stderr)
+            order_args = [*control_args, '--sqli-control-probe-development-mode', '--sqli-order-probe']
+            order_run = run(*order_args, '--sqli-order-probe-development-mode', '--out', root / 'order-dev.json')
+            self.assertEqual(order_run.returncode, 0, order_run.stderr)
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in json.loads((root / 'order-dev.json').read_text())['groups']))
+            order_reused = run(*order_args, '--sqli-order-probe-development-manifest', source / 'manifest.json',
+                               '--sqli-order-probe-development-manifest', second_manifest, '--out', root / 'order-reused.json')
+            self.assertNotEqual(order_reused.returncode, 0)
+            self.assertIn('Order probe development source cannot be reused', order_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
