@@ -25,10 +25,21 @@ from numeric_sqli_indicators import indicators as numeric_sqli_indicators
 from sqli_probe_indicators import indicators as sqli_probe_indicators
 from sqli_boolean_probe import indicators as sqli_boolean_probe
 from sqli_quote_probe import indicators as sqli_quote_probe
+from sqli_control_probe import indicators as sqli_control_probe
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_control_probe_respects_input_bounds(self):
+        attack = "if(1=1) select 7 else drop function f"
+        self.assertTrue(sqli_control_probe('/?q=if%281%3D1%29+select+7+else+drop+function+f', {}, '')['control_flow'])
+        self.assertTrue(sqli_control_probe('/', {'content-type': 'application/x-www-form-urlencoded'}, 'q=%27+group+by+t.x+having+%271%3D1')['group_having'])
+        self.assertFalse(any(sqli_control_probe('/', {'cookie': attack}, '').values()))
+        self.assertFalse(any(sqli_control_probe('/', {'content-type': 'application/octet-stream'}, attack).values()))
+        self.assertFalse(any(sqli_control_probe('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, attack).values()))
+        self.assertFalse(any(sqli_control_probe('/', {'content-type': 'text/plain'}, 'x' * 65536 + attack).values()))
+        self.assertFalse(any(sqli_control_probe('/?q=if%281%3D2%29+select+7+else+drop+function+f', {}, '').values()))
+
     def test_sqli_quote_probe_bounded_query_and_headers(self):
         attack = "''' UNION SELECT"
         self.assertTrue(sqli_quote_probe('/?q=%27%27%27+UNION+SELECT', {}, '')['quote_sql'])
@@ -498,6 +509,14 @@ class ExternalInputTests(unittest.TestCase):
                                '--sqli-quote-probe-development-manifest', second_manifest, '--out', root / 'quote-reused.json')
             self.assertNotEqual(quote_reused.returncode, 0)
             self.assertIn('Quote probe development source cannot be reused', quote_reused.stderr)
+            control_args = [*quote_args, '--sqli-quote-probe-development-mode', '--sqli-control-probe']
+            control_run = run(*control_args, '--sqli-control-probe-development-mode', '--out', root / 'control-dev.json')
+            self.assertEqual(control_run.returncode, 0, control_run.stderr)
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in json.loads((root / 'control-dev.json').read_text())['groups']))
+            control_reused = run(*control_args, '--sqli-control-probe-development-manifest', source / 'manifest.json',
+                                 '--sqli-control-probe-development-manifest', second_manifest, '--out', root / 'control-reused.json')
+            self.assertNotEqual(control_reused.returncode, 0)
+            self.assertIn('Control probe development source cannot be reused', control_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
