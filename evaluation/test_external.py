@@ -23,10 +23,21 @@ from sqli_indicators import indicators as sqli_indicators
 from boolean_sqli_indicators import indicators as boolean_sqli_indicators
 from numeric_sqli_indicators import indicators as numeric_sqli_indicators
 from sqli_probe_indicators import indicators as sqli_probe_indicators
+from sqli_boolean_probe import indicators as sqli_boolean_probe
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_sqli_boolean_probe_is_bounded_and_excludes_headers(self):
+        attack = "' and 17=17"
+        self.assertTrue(sqli_boolean_probe('/?q=%27+and+17%3D17', {}, '')['quoted_boolean'])
+        self.assertTrue(sqli_boolean_probe('/', {'content-type': 'application/x-www-form-urlencoded'}, 'q=%27+group+by+x+having+1%3D1')['quoted_group'])
+        self.assertFalse(any(sqli_boolean_probe('/', {'cookie': attack}, '').values()))
+        self.assertFalse(any(sqli_boolean_probe('/', {'content-type': 'application/octet-stream'}, attack).values()))
+        self.assertFalse(any(sqli_boolean_probe('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, attack).values()))
+        self.assertFalse(any(sqli_boolean_probe('/', {'content-type': 'text/plain'}, 'x' * 65536 + attack).values()))
+        self.assertFalse(any(sqli_boolean_probe('/?q=%27+and+17%3D18', {}, '').values()))
+
     def test_sqli_probe_query_decoding_and_boundaries(self):
         attack = "' ORDER BY 1--"
         self.assertTrue(sqli_probe_indicators('/?q=%27+ORDER+BY+1--', {}, '')['order_probe'])
@@ -460,6 +471,14 @@ class ExternalInputTests(unittest.TestCase):
                                '--sqli-probe-development-manifest', second_manifest, '--out', root / 'probe-reused.json')
             self.assertNotEqual(probe_reused.returncode, 0)
             self.assertIn('SQLi probe development source cannot be reused', probe_reused.stderr)
+            bp_args = [*probe_args, '--sqli-probe-development-mode', '--sqli-boolean-probe']
+            bp_run = run(*bp_args, '--sqli-boolean-probe-development-mode', '--out', root / 'bp-dev.json')
+            self.assertEqual(bp_run.returncode, 0, bp_run.stderr)
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in json.loads((root / 'bp-dev.json').read_text())['groups']))
+            bp_reused = run(*bp_args, '--sqli-boolean-probe-development-manifest', source / 'manifest.json',
+                            '--sqli-boolean-probe-development-manifest', second_manifest, '--out', root / 'bp-reused.json')
+            self.assertNotEqual(bp_reused.returncode, 0)
+            self.assertIn('Boolean probe development source cannot be reused', bp_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
