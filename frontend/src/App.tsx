@@ -62,7 +62,9 @@ export default function App() {
   const [stats, setStats] = useState({
     totalScored: 0,
     totalBlocked: 0,
-    blocksByType: {}
+    blocksByType: {},
+    totalObserved: 0,
+    observedByType: {}
   });
   const [isLoadingData, setIsLoadingData] = useState(false);
 
@@ -84,6 +86,7 @@ export default function App() {
 
   // Security WAF controls state
   const [sensitivity, setSensitivity] = useState(0.8);
+  const [mlMode, setMlMode] = useState('observe');
   const [testPayload, setTestPayload] = useState('GET /apps/sample-app-1/search?q=UNION SELECT 1,2,3');
   const [testResult, setTestResult] = useState(null);
   const [isTestingPayload, setIsTestingPayload] = useState(false);
@@ -150,9 +153,8 @@ export default function App() {
     fetch(`${GATEWAY_BASE}/config`)
       .then((res) => res.json())
       .then((cfg) => {
-        if (typeof cfg.confidenceThreshold === 'number') {
-          setSensitivity(cfg.confidenceThreshold);
-        }
+        if (typeof cfg.confidenceThreshold === 'number') setSensitivity(cfg.confidenceThreshold);
+        if (cfg.mlMode === 'observe' || cfg.mlMode === 'enforce') setMlMode(cfg.mlMode);
       })
       .catch(() => {});
   }, []);
@@ -248,7 +250,7 @@ export default function App() {
       } else {
         setTestResult({
           status: 'allowed',
-          title: `ALLOWED (BENIGN REQUEST — STATUS ${res.status})`,
+          title: mlMode === 'observe' ? 'FORWARDED (observation mode): check the log stream for an OBSERVED entry' : `ALLOWED (BENIGN REQUEST — STATUS ${res.status})`,
           threat: 'CLEAN',
           confidence: '99.2%',
           duration: `${duration}ms`,
@@ -585,7 +587,7 @@ export default function App() {
           {[
             { id: 'overview', label: 'Overview', icon: Box },
             { id: 'deployments', label: 'Deployments', icon: Layers, count: apps.length },
-            { id: 'security', label: 'Security Shield (WAF)', icon: ShieldCheck, badge: `${stats.totalBlocked || 0} Blocked` },
+            { id: 'security', label: 'Security Shield (WAF)', icon: ShieldCheck, badge: `${stats.totalBlocked || 0} Blocked · ${stats.totalObserved || 0} Observed` },
             { id: 'ml-thesis', label: 'ML Thesis & Benchmark', icon: Cpu },
             { id: 'settings', label: 'Settings', icon: Settings },
           ].map((tab) => {
@@ -669,6 +671,7 @@ export default function App() {
                     <div className="text-2xl font-bold font-mono text-red-400 mt-1">
                       {stats.totalBlocked || 0}
                     </div>
+                    <div className="text-[11px] text-amber-400 mt-1">Observed (not blocked): {stats.totalObserved || 0}</div>
                     <div className="text-[11px] text-neutral-500 mt-1 truncate" title={threatTypeSummary}>
                       {threatTypeSummary}
                     </div>
@@ -930,6 +933,9 @@ export default function App() {
         {/* =================================================================== */}
         {activeTab === 'security' && (
           <div className="space-y-6">
+            <div className={`rounded-lg px-4 py-3 text-xs font-mono font-semibold border ${mlMode === 'observe' ? 'bg-amber-950/40 border-amber-800/50 text-amber-300' : 'bg-neutral-900 border-neutral-700 text-neutral-300'}`}>
+              {mlMode === 'observe' ? 'OBSERVATION MODE: detections are logged but requests are NOT blocked' : 'ENFORCEMENT MODE'}
+            </div>
             {/* Header Hero Banner (Slide 1 & 3 of PDF) */}
             <div className="bg-[#0a0a0a] border border-[#222222] rounded-xl p-6 relative overflow-hidden">
               <div className="max-w-2xl">
@@ -955,6 +961,7 @@ export default function App() {
                 <div className="px-3 py-1.5 rounded-md bg-[#111111] border border-red-900/40 font-mono text-red-400">
                   Total Blocked: <strong>{stats.totalBlocked || 0}</strong>
                 </div>
+                <div className="px-3 py-1.5 rounded-md bg-[#111111] border border-amber-900/40 font-mono text-amber-400">Observed (not blocked): <strong>{stats.totalObserved || 0}</strong></div>
                 <div className="px-3 py-1.5 rounded-md bg-[#111111] border border-[#222222] font-mono text-amber-400">
                   SQLi Intercepts: <strong>{stats.blocksByType?.SQLI || stats.blocksByType?.SQLi || 0}</strong>
                 </div>
@@ -1247,7 +1254,7 @@ export default function App() {
                             {new Date(log.timestamp).toLocaleTimeString()}
                           </td>
                           <td className="py-2.5 px-3">
-                            <span className="font-semibold text-red-400">
+                            <span className={`font-semibold ${log.action === 'CLASSIFIER_UNAVAILABLE' ? 'text-neutral-400' : log.action === 'WOULD_BLOCK' ? 'text-amber-400' : 'text-red-400'}`}>
                               {log.attack_type || log.attackType || 'THREAT'}
                             </span>
                           </td>
@@ -1258,8 +1265,8 @@ export default function App() {
                             {((log.confidence ?? 0.94) * 100).toFixed(1)}%
                           </td>
                           <td className="py-2.5 px-3 text-right">
-                            <span className="px-1.5 py-0.5 rounded text-[10px] bg-red-950/40 border border-red-800/40 text-red-400 font-bold uppercase">
-                              {log.action || 'BLOCKED'}
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${log.action === 'CLASSIFIER_UNAVAILABLE' ? 'bg-neutral-900 border border-neutral-700 text-neutral-400' : log.action === 'WOULD_BLOCK' ? 'bg-amber-950/40 border border-amber-800/40 text-amber-400' : 'bg-red-950/40 border border-red-800/40 text-red-400'}`} title={log.action === 'WOULD_BLOCK' ? 'Forwarded to the app, not blocked' : log.action === 'CLASSIFIER_UNAVAILABLE' ? 'Classifier unavailable, traffic forwarded unchecked' : ''}>
+                              {log.action === 'WOULD_BLOCK' ? 'OBSERVED' : (log.action || 'BLOCKED')}
                             </span>
                           </td>
                         </tr>
@@ -1646,7 +1653,7 @@ export default function App() {
               </div>
               <div>
                 <span className="text-neutral-500 block text-[10px]">GATEWAY ACTION</span>
-                <span className="text-red-400 font-bold">{selectedLog.action || 'BLOCKED (403)'}</span>
+                <span className={`font-bold ${selectedLog.action === 'WOULD_BLOCK' ? 'text-amber-400' : selectedLog.action === 'CLASSIFIER_UNAVAILABLE' ? 'text-neutral-400' : 'text-red-400'}`}>{selectedLog.action === 'WOULD_BLOCK' ? 'OBSERVED — Forwarded to the app, not blocked' : selectedLog.action === 'CLASSIFIER_UNAVAILABLE' ? 'CLASSIFIER_UNAVAILABLE — Classifier unavailable, traffic forwarded unchecked' : (selectedLog.action || 'BLOCKED (403)')}</span>
               </div>
               <div>
                 <span className="text-neutral-500 block text-[10px]">TIMESTAMP</span>

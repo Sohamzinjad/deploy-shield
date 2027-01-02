@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS security_logs (
   action TEXT DEFAULT 'BLOCKED'
 );
 
+CREATE INDEX IF NOT EXISTS idx_security_logs_action_ts
+  ON security_logs (action, timestamp DESC);
+
 -- Materialized or standard aggregation view for dashboard telemetry
 CREATE OR REPLACE VIEW app_stats AS
 SELECT

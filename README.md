@@ -45,3 +45,12 @@ npm run build --prefix frontend
 - Only HTTP(S) repository URLs without embedded credentials are accepted.
 - Deployed containers are not published directly to host ports; access them through `/apps/:appId/` on the gateway.
 - Building untrusted repositories is inherently risky. Run this stack only on an isolated development machine and do not expose the Docker socket or build service to the internet.
+
+
+## Observation and enforcement details
+
+`ML_MODE=observe` is the default. Above-threshold detections are recorded as `WOULD_BLOCK` and forwarded. Classifier outages, timeouts, and invalid responses are recorded as `CLASSIFIER_UNAVAILABLE` at most once per 30 seconds per gateway process; traffic continues unchecked. The Security tab shows the active mode and separate observed counts. `ML_MODE=enforce` keeps the 403 plus `BLOCKED` log behavior and returns 503 when classification fails.
+
+Observation writes use `OBSERVE_LOG_MAX_PER_MINUTE` (default 600) per gateway process. Excess writes are dropped and counted as `observed_dropped` in gateway `GET /api/stats`; forwarding is unaffected. This cap is per process, not shared across replicas. Request paths are attacker-controlled and are stored without PII or secret redaction.
+
+Database SSL does not depend on `NODE_ENV`. `DATABASE_SSL=true` or `false` overrides URL detection. Otherwise SSL is enabled for `sslmode=require`, `verify-ca`, `verify-full`, or a `neon.tech` host. Certificate verification is off by default for compatibility, which permits man-in-the-middle attacks; set `DATABASE_SSL_REJECT_UNAUTHORIZED=true` to enable certificate verification.

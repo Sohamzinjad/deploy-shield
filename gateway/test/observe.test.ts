@@ -4,6 +4,7 @@ import http from 'node:http';
 import { gzipSync } from 'node:zlib';
 
 process.env.ML_MODE = 'observe';
+process.env.INTERNAL_SERVICE_TOKEN = 'test-gateway-token';
 process.env.ML_TIMEOUT_MS = '50';
 process.env.GATEWAY_MAX_BODY_BYTES = '4096';
 process.env.ML_MAX_BODY_BYTES = '64';
@@ -26,6 +27,8 @@ test('observation mode forwards requests on detections and classifier failures',
   console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
   let mode = 'attack';
   let received: any;
+  const securityLogs: Array<{ payload: any; token: string }> = [];
+  let logBehavior = 'ok';
   global.fetch = (async (url: any, options: any) => {
     if (String(url).includes('/classify')) {
       received = JSON.parse(options.body);
@@ -33,6 +36,12 @@ test('observation mode forwards requests on detections and classifier failures',
       if (mode === 'invalid') return new Response('{}');
       if (mode === 'timeout') return await new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(new Error('timeout'))));
       return Response.json({ is_malicious: true, label: 'sqli', confidence: 0.99 });
+    }
+    if (String(url).includes('/api/logs')) {
+      securityLogs.push({ payload: JSON.parse(options.body), token: options.headers['X-Internal-Service-Token'] });
+      if (logBehavior === 'fail') throw new Error('api offline');
+      if (logBehavior === 'hang') return await new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(new Error('log timeout'))));
+      return Response.json({});
     }
     if (String(url).includes('/api/apps/app-1')) return Response.json({ status: 'running', targetUrl: `http://127.0.0.1:${upstreamPort}` });
     return Response.json({});
@@ -65,11 +74,21 @@ test('observation mode forwards requests on detections and classifier failures',
   });
   try {
     for (mode of ['attack', 'unavailable', 'invalid', 'timeout']) assert.equal(await request(), 404);
+    const config = await new Promise<any>((resolve, reject) => http.get({ hostname: '127.0.0.1', port, path: '/config' }, res => { let data = ''; res.on('data', c => data += c); res.on('end', () => resolve(JSON.parse(data))); }).on('error', reject));
+    assert.equal(config.mlMode, 'observe');
     assert.equal(received.url, '/unknown?q=1');
     assert.equal(received.body, '{"value":"hello"}');
     assert.equal(received.headers['user-agent'], 'test');
     for (mode of ['attack', 'unavailable', 'invalid', 'timeout']) assert.equal(await proxyRequest(), '200:upstream reached');
-    mode = 'attack';
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(securityLogs.filter(row => row.payload.action === 'WOULD_BLOCK').length, 2);
+    assert.ok(securityLogs.filter(row => row.payload.action === 'WOULD_BLOCK').every(row => row.token === 'test-gateway-token'));
+    assert.equal(securityLogs.filter(row => row.payload.action === 'CLASSIFIER_UNAVAILABLE').length, 1);
+    mode = 'attack'; logBehavior = 'fail';
+    assert.equal(await proxyRequest(), '200:upstream reached');
+    logBehavior = 'hang';
+    assert.equal(await proxyRequest(), '200:upstream reached');
+    mode = 'attack'; logBehavior = 'ok';
     for (const [body, type] of [['{ "x": "a&b" }', 'application/json'], ['x=a%26b&x=c', 'application/x-www-form-urlencoded']]) {
       assert.equal(await proxyBody(body, type), body);
       assert.equal(received.body, body);

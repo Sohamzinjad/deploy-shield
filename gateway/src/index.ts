@@ -11,6 +11,38 @@ const JWT_SECRET = process.env.JWT_SECRET || 'development-only-change-me';
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || 'http://localhost:3000';
 let CONFIDENCE_THRESHOLD = parseFloat(process.env.CONFIDENCE_THRESHOLD || '0.8');
 const ML_MODE = process.env.ML_MODE || 'observe';
+const OBSERVE_LOG_MAX_PER_MINUTE = Number(process.env.OBSERVE_LOG_MAX_PER_MINUTE || 600);
+if (!Number.isSafeInteger(OBSERVE_LOG_MAX_PER_MINUTE) || OBSERVE_LOG_MAX_PER_MINUTE < 0) throw new Error('OBSERVE_LOG_MAX_PER_MINUTE must be a non-negative integer');
+let observeWindowStartedAt = Date.now();
+let observeLogsInWindow = 0;
+let observedDropped = 0;
+let lastClassifierUnavailableLogAt = 0;
+
+function postSecurityLog(payload: Record<string, unknown>): void {
+  void Promise.resolve().then(() => fetch(`${API_SERVER_URL}/api/logs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Internal-Service-Token': INTERNAL_SERVICE_TOKEN },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(1000)
+  })).then((response) => {
+    if (!response.ok) console.warn(`[Gateway Warning] Failed logging security event: api-server returned HTTP ${response.status}`);
+  }).catch((err: any) => console.warn('[Gateway Warning] Failed logging security event:', err?.message || err));
+}
+
+function logObservedDetection(req: Request, label: string, confidence: number): void {
+  const now = Date.now();
+  if (now - observeWindowStartedAt >= 60_000) { observeWindowStartedAt = now; observeLogsInWindow = 0; }
+  if (observeLogsInWindow >= OBSERVE_LOG_MAX_PER_MINUTE) { observedDropped++; return; }
+  observeLogsInWindow++;
+  postSecurityLog({ timestamp: new Date().toISOString(), clientIp: req.ip || req.socket.remoteAddress || '127.0.0.1', method: req.method, path: req.originalUrl, attackType: label.toUpperCase(), confidence, action: 'WOULD_BLOCK' });
+}
+
+function logClassifierUnavailable(req: Request): void {
+  const now = Date.now();
+  if (now - lastClassifierUnavailableLogAt < 30_000) return;
+  lastClassifierUnavailableLogAt = now;
+  postSecurityLog({ timestamp: new Date().toISOString(), clientIp: req.ip || req.socket.remoteAddress || '127.0.0.1', method: req.method, path: req.originalUrl, attackType: 'CLASSIFIER_ERROR', confidence: 0, action: 'CLASSIFIER_UNAVAILABLE' });
+}
 if (!['observe', 'enforce'].includes(ML_MODE)) throw new Error('ML_MODE must be observe or enforce');
 const ML_TIMEOUT_MS = Number(process.env.ML_TIMEOUT_MS || 2000);
 if (!Number.isFinite(ML_TIMEOUT_MS) || ML_TIMEOUT_MS <= 0) throw new Error('ML_TIMEOUT_MS must be positive');
@@ -115,7 +147,7 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void | R
 
 // Dynamic Security Sensitivity Control is restricted to dashboard administrators.
 app.get('/config', (req: Request, res: Response) => {
-  res.json({ confidenceThreshold: CONFIDENCE_THRESHOLD });
+  res.json({ confidenceThreshold: CONFIDENCE_THRESHOLD, mlMode: ML_MODE });
 });
 
 app.post('/config', requireAdmin, (req: Request, res: Response) => {
@@ -135,7 +167,7 @@ app.get('/health', (req: Request, res: Response) => {
 
 // Latency & throughput stats endpoint
 app.get('/api/stats', (req: Request, res: Response) => {
-  res.json({ ...getLatencyStats(), confidence_threshold: CONFIDENCE_THRESHOLD, ml_mode: ML_MODE });
+  res.json({ ...getLatencyStats(), confidence_threshold: CONFIDENCE_THRESHOLD, ml_mode: ML_MODE, observed_dropped: observedDropped });
 });
 
 // Middleware: ML Classification and Security Interception
@@ -179,7 +211,7 @@ const mlSecurityMiddleware = async (req: Request, res: Response, next: NextFunct
 
     if (!mlResponse.ok) {
       console.warn(`[Gateway Warning] ML service returned HTTP ${mlResponse.status}`);
-      if (ML_MODE === 'observe') { console.error('[ML ALERT] Classifier unavailable; request allowed in observation mode'); return next(); }
+      if (ML_MODE === 'observe') { console.error('[ML ALERT] Classifier unavailable; request allowed in observation mode'); logClassifierUnavailable(req); return next(); }
       return res.status(503).json({ error: 'Security classifier unavailable; request was not forwarded' });
     }
 
@@ -201,6 +233,7 @@ const mlSecurityMiddleware = async (req: Request, res: Response, next: NextFunct
     if (result.is_malicious && result.confidence >= CONFIDENCE_THRESHOLD) {
       if (ML_MODE === 'observe') {
         console.warn(`[ML OBSERVE] Would block request | Threat: ${result.label} | Score: ${result.confidence}`);
+        logObservedDetection(req, result.label, result.confidence);
         return next();
       }
       console.warn(`[SECURITY BLOCK] Path: ${req.originalUrl} | Threat: ${result.label} | Score: ${result.confidence}`);
@@ -237,7 +270,7 @@ const mlSecurityMiddleware = async (req: Request, res: Response, next: NextFunct
     next();
   } catch (err: any) {
     console.error('[Gateway Error] ML classification middleware error:', err.message);
-    if (ML_MODE === 'observe') { console.error('[ML ALERT] Classifier unavailable; request allowed in observation mode'); return next(); }
+    if (ML_MODE === 'observe') { console.error('[ML ALERT] Classifier unavailable; request allowed in observation mode'); logClassifierUnavailable(req); return next(); }
     return res.status(503).json({ error: 'Security classifier unavailable; request was not forwarded' });
   }
 };

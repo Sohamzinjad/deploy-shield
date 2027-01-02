@@ -213,6 +213,11 @@ app.post('/api/apps/deploy', async (req: Request, res: Response) => {
 // Record a security event from the gateway
 app.post('/api/logs', async (req: Request, res: Response) => {
   const { timestamp, clientIp, method, path, attackType, confidence, action } = req.body;
+  const allowedActions = ['BLOCKED', 'WOULD_BLOCK', 'CLASSIFIER_UNAVAILABLE'];
+  const selectedAction = action ?? 'BLOCKED';
+  if (!allowedActions.includes(selectedAction)) return res.status(400).json({ error: 'Invalid action' });
+  const numericConfidence = Number(confidence ?? 0.9);
+  if (!Number.isFinite(numericConfidence)) return res.status(400).json({ error: 'Invalid confidence' });
   const id = `evt-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   try {
     await pool.query(
@@ -223,10 +228,10 @@ app.post('/api/logs', async (req: Request, res: Response) => {
         timestamp || new Date().toISOString(),
         clientIp || req.ip || '127.0.0.1',
         method || 'GET',
-        path || '/',
-        attackType || 'Unknown',
-        confidence ?? 0.9,
-        action || 'BLOCKED'
+        String(path || '/').slice(0, 2048),
+        String(attackType || 'Unknown').slice(0, 64),
+        Math.max(0, Math.min(1, numericConfidence)),
+        selectedAction
       ]
     );
     res.status(201).json({ message: 'Log recorded', id });
@@ -288,12 +293,13 @@ app.get('/api/stats', async (req: Request, res: Response) => {
 
     // Every blocked request had to be inspected and scored by the ML model
     const totalScored = Math.max(recordedScored, totalBlocked);
+    const observedRes = await pool.query(
+      `SELECT attack_type, COUNT(*)::INTEGER AS cnt FROM security_logs WHERE action = 'WOULD_BLOCK' GROUP BY attack_type`
+    );
+    const observedByType = Object.fromEntries(observedRes.rows.map((row: any) => [row.attack_type || 'UNKNOWN', Number(row.cnt)]));
+    const totalObserved = observedRes.rows.reduce((sum: number, row: any) => sum + Number(row.cnt), 0);
 
-    res.json({
-      totalScored,
-      totalBlocked,
-      blocksByType: stats.blocks_by_type || {}
-    });
+    res.json({ totalScored, totalBlocked, blocksByType: stats.blocks_by_type || {}, totalObserved, observedByType });
   } catch (e: any) {
     console.error('[DB Error]', e.message);
     res.status(500).json({ error: 'Database error while computing stats' });

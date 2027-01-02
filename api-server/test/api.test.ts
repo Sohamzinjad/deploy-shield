@@ -10,6 +10,9 @@ jest.mock('../src/db', () => ({
       if (sql.includes('app_stats')) {
         return { rows: [{ total_blocked: 5, blocks_by_type: { SQLI: 3, XSS: 2 } }] };
       }
+      if (sql.includes('GROUP BY attack_type')) {
+        return { rows: [{ attack_type: 'SQLI', cnt: 2 }] };
+      }
       if (sql.includes('system_metrics')) {
         return { rows: [{ value: '50' }] };
       }
@@ -49,6 +52,11 @@ describe('DeployShield API Server Integration Tests', () => {
   });
 
   describe('Health Endpoint', () => {
+    it('GET /health/ready checks database connectivity', async () => {
+      const res = await request(app).get('/health/ready');
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ status: 'ready' });
+    });
     it('GET /health should return 200 and status ok', async () => {
       const res = await request(app).get('/health');
       expect(res.status).toBe(200);
@@ -165,6 +173,8 @@ describe('DeployShield API Server Integration Tests', () => {
       expect(res.status).toBe(200);
       expect(res.body.totalBlocked).toBe(5);
       expect(res.body.blocksByType).toHaveProperty('SQLI');
+      expect(res.body.totalObserved).toBe(2);
+      expect(res.body.observedByType).toEqual({ SQLI: 2 });
     });
 
     it('POST /api/logs rejects requests without an internal service token', async () => {
@@ -187,6 +197,32 @@ describe('DeployShield API Server Integration Tests', () => {
 
       expect(res.status).toBe(201);
       expect(res.body.message).toBe('Log recorded');
+    });
+
+    it('rejects unknown actions and accepts omitted action as BLOCKED', async () => {
+      const { pool } = require('../src/db');
+      const query = pool.query as jest.Mock;
+      const bad = await request(app).post('/api/logs').set('X-Internal-Service-Token', 'test-internal-service-token').send({ action: 'NOPE' });
+      expect(bad.status).toBe(400);
+      const before = query.mock.calls.length;
+      const ok = await request(app).post('/api/logs').set('X-Internal-Service-Token', 'test-internal-service-token').send({});
+      expect(ok.status).toBe(201);
+      expect(query.mock.calls.slice(before).at(-1)?.[1]?.[7]).toBe('BLOCKED');
+    });
+
+    it('accepts observed action and bounds stored fields', async () => {
+      const { pool } = require('../src/db');
+      const query = pool.query as jest.Mock;
+      const before = query.mock.calls.length;
+      const res = await request(app).post('/api/logs').set('X-Internal-Service-Token', 'test-internal-service-token').send({
+        action: 'WOULD_BLOCK', path: 'p'.repeat(2100), attackType: 'x'.repeat(80), confidence: 4
+      });
+      expect(res.status).toBe(201);
+      const values = query.mock.calls.slice(before).at(-1)?.[1];
+      expect(values[4]).toHaveLength(2048);
+      expect(values[5]).toHaveLength(64);
+      expect(values[6]).toBe(1);
+      expect(values[7]).toBe('WOULD_BLOCK');
     });
 
     it('POST /api/apps/register succeeds with the internal build-service token', async () => {

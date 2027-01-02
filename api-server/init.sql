@@ -1,4 +1,5 @@
--- DeployShield PostgreSQL schema. Applied by api-server at startup.
+-- DeployShield PostgreSQL Database Schema & Analytics Views
+
 CREATE TABLE IF NOT EXISTS apps (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -21,6 +22,10 @@ CREATE TABLE IF NOT EXISTS security_logs (
   action TEXT DEFAULT 'BLOCKED'
 );
 
+CREATE INDEX IF NOT EXISTS idx_security_logs_action_ts
+  ON security_logs (action, timestamp DESC);
+
+-- Materialized or standard aggregation view for dashboard telemetry
 CREATE OR REPLACE VIEW app_stats AS
 SELECT
   COALESCE((SELECT COUNT(*)::INTEGER FROM security_logs WHERE action = 'BLOCKED'), 0) AS total_blocked,
