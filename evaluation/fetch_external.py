@@ -25,6 +25,7 @@ WEBSITE_SETS = {
     'fresh-test-9': ('desigual_hl', 'dietdoctor_mu', 'dogpile', 'dropbox_al', 'duckduckgo', 'duckyou'),
     'fresh-test-10': ('ebay', 'ecosia', 'epicgamesstore', 'epicurious', 'etsy', 'euronews'),
     'fresh-test-11': ('elcorteingle_s', 'ellesse', 'el_tiempo', 'eluniversal', 'expedia', 'extrastores'),
+    'fresh-test-20': ('jamieoliver', 'jbhifi', 'jcrewfactory_az', 'jd', 'jennycraig_ni', 'justeat'),
     'fresh-test-19': ('icloud_al', 'iconmeals', 'iherb_mu', 'ikea', 'instacart_az', 'ionos_hl'),
     'fresh-test-18': ('hopper', 'hostelworld', 'hot-cinema', 'houzz_mu', 'huffpost', 'hungryroot'),
     'fresh-test-17': ('homedepot', 'hopper_al', 'hostelworld_al', 'hostgator_hl', 'hotels_al', 'hotwire_al'),

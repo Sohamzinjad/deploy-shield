@@ -28,10 +28,21 @@ from sqli_quote_probe import indicators as sqli_quote_probe
 from sqli_control_probe import indicators as sqli_control_probe
 from sqli_order_probe import indicators as sqli_order_probe
 from sqli_having_probe import indicators as sqli_having_probe
+from sqli_case_probe import indicators as sqli_case_probe
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_case_probe_respects_input_bounds(self):
+        attack = "and (select (case when (1=2) then 1 end))"
+        self.assertTrue(sqli_case_probe('/?q=and+%28select+%28case+when+%281%3D2%29+then+1', {}, '')['numeric_case'])
+        self.assertTrue(sqli_case_probe('/', {'content-type': 'application/x-www-form-urlencoded'}, 'q=and+%28select+%28case+when+1%3D2+then+1')['numeric_case'])
+        self.assertFalse(any(sqli_case_probe('/', {'cookie': attack}, '').values()))
+        self.assertFalse(any(sqli_case_probe('/', {'content-type': 'application/octet-stream'}, attack).values()))
+        self.assertFalse(any(sqli_case_probe('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, attack).values()))
+        self.assertFalse(any(sqli_case_probe('/', {'content-type': 'text/plain'}, 'x' * 65536 + attack).values()))
+        self.assertFalse(any(sqli_case_probe('/?q=case+when+normal+then+1', {}, '').values()))
+
     def test_having_probe_respects_input_bounds(self):
         attack = "group by t.x having 1=1"
         self.assertTrue(sqli_having_probe('/?q=group+by+t.x+having+1%3D1', {}, '')['qualified_having'])
@@ -266,6 +277,8 @@ class ExternalInputTests(unittest.TestCase):
         self.assertTrue(api_like('/api/items', {}))
         self.assertTrue(api_like('/wp-json/wp/v2/posts', {}))
         self.assertTrue(api_like('/wp-json', {}))
+        self.assertTrue(api_like('/?rest_route=%2Fcalendar%2Fv1%2Fevents', {}))
+        self.assertFalse(api_like('/?rest_route=not-a-route', {}))
         self.assertTrue(api_like('/xmlrpc.php', {}))
         self.assertTrue(api_like('/wp-admin/admin-ajax.php', {}))
         self.assertTrue(api_like('/other', {'Content-Type': 'application/json'}))
@@ -559,6 +572,14 @@ class ExternalInputTests(unittest.TestCase):
                                 '--sqli-having-probe-development-manifest', second_manifest, '--out', root / 'having-reused.json')
             self.assertNotEqual(having_reused.returncode, 0)
             self.assertIn('Having probe development source cannot be reused', having_reused.stderr)
+            case_args = [*having_args, '--sqli-having-probe-development-mode', '--sqli-case-probe']
+            case_run = run(*case_args, '--sqli-case-probe-development-mode', '--out', root / 'case-dev.json')
+            self.assertEqual(case_run.returncode, 0, case_run.stderr)
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in json.loads((root / 'case-dev.json').read_text())['groups']))
+            case_reused = run(*case_args, '--sqli-case-probe-development-manifest', source / 'manifest.json',
+                              '--sqli-case-probe-development-manifest', second_manifest, '--out', root / 'case-reused.json')
+            self.assertNotEqual(case_reused.returncode, 0)
+            self.assertIn('Case probe development source cannot be reused', case_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
