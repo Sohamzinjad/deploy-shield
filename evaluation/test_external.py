@@ -24,10 +24,21 @@ from boolean_sqli_indicators import indicators as boolean_sqli_indicators
 from numeric_sqli_indicators import indicators as numeric_sqli_indicators
 from sqli_probe_indicators import indicators as sqli_probe_indicators
 from sqli_boolean_probe import indicators as sqli_boolean_probe
+from sqli_quote_probe import indicators as sqli_quote_probe
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_sqli_quote_probe_bounded_query_and_headers(self):
+        attack = "''' UNION SELECT"
+        self.assertTrue(sqli_quote_probe('/?q=%27%27%27+UNION+SELECT', {}, '')['quote_sql'])
+        self.assertTrue(sqli_quote_probe('/', {'content-type': 'application/x-www-form-urlencoded'}, 'q=%27%27%27+SELECT')['quote_sql'])
+        self.assertFalse(any(sqli_quote_probe('/', {'cookie': attack}, '').values()))
+        self.assertFalse(any(sqli_quote_probe('/', {'content-type': 'application/octet-stream'}, attack).values()))
+        self.assertFalse(any(sqli_quote_probe('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, attack).values()))
+        self.assertFalse(any(sqli_quote_probe('/', {'content-type': 'text/plain'}, 'x' * 65536 + attack).values()))
+        self.assertFalse(any(sqli_quote_probe('/?q=%27%27+SELECT', {}, '').values()))
+
     def test_sqli_boolean_probe_is_bounded_and_excludes_headers(self):
         attack = "' and 17=17"
         self.assertTrue(sqli_boolean_probe('/?q=%27+and+17%3D17', {}, '')['quoted_boolean'])
@@ -479,6 +490,14 @@ class ExternalInputTests(unittest.TestCase):
                             '--sqli-boolean-probe-development-manifest', second_manifest, '--out', root / 'bp-reused.json')
             self.assertNotEqual(bp_reused.returncode, 0)
             self.assertIn('Boolean probe development source cannot be reused', bp_reused.stderr)
+            quote_args = [*bp_args, '--sqli-boolean-probe-development-mode', '--sqli-quote-probe']
+            quote_run = run(*quote_args, '--sqli-quote-probe-development-mode', '--out', root / 'quote-dev.json')
+            self.assertEqual(quote_run.returncode, 0, quote_run.stderr)
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in json.loads((root / 'quote-dev.json').read_text())['groups']))
+            quote_reused = run(*quote_args, '--sqli-quote-probe-development-manifest', source / 'manifest.json',
+                               '--sqli-quote-probe-development-manifest', second_manifest, '--out', root / 'quote-reused.json')
+            self.assertNotEqual(quote_reused.returncode, 0)
+            self.assertIn('Quote probe development source cannot be reused', quote_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
