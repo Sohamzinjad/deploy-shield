@@ -22,10 +22,22 @@ from structural_indicators import indicators as structural_indicators
 from sqli_indicators import indicators as sqli_indicators
 from boolean_sqli_indicators import indicators as boolean_sqli_indicators
 from numeric_sqli_indicators import indicators as numeric_sqli_indicators
+from sqli_probe_indicators import indicators as sqli_probe_indicators
 from normalize_wamm import values as wamm_values
 
 
 class ExternalInputTests(unittest.TestCase):
+    def test_sqli_probe_query_decoding_and_boundaries(self):
+        attack = "' ORDER BY 1--"
+        self.assertTrue(sqli_probe_indicators('/?q=%27+ORDER+BY+1--', {}, '')['order_probe'])
+        self.assertTrue(sqli_probe_indicators('/', {'content-type': 'application/x-www-form-urlencoded'}, 'q=%27+ORDER+BY+1--')['order_probe'])
+        self.assertFalse(any(sqli_probe_indicators('/%27+ORDER+BY+1--', {}, '').values()))
+        self.assertFalse(any(sqli_probe_indicators('/', {'cookie': attack}, '').values()))
+        self.assertFalse(any(sqli_probe_indicators('/', {'content-type': 'application/octet-stream'}, attack).values()))
+        self.assertFalse(any(sqli_probe_indicators('/', {'content-type': 'text/plain', 'content-encoding': 'gzip'}, attack).values()))
+        self.assertFalse(any(sqli_probe_indicators('/', {'content-type': 'text/plain'}, 'x' * 65536 + attack).values()))
+        self.assertFalse(any(sqli_probe_indicators('/?q=order+by+1', {}, '').values()))
+
     def test_numeric_sqli_signal_respects_text_boundaries(self):
         attack = "false or 42=42 --"
         self.assertTrue(numeric_sqli_indicators('/?q=false%20or%2042%3D42%20--', {}, '')['numeric_tautology'])
@@ -440,6 +452,14 @@ class ExternalInputTests(unittest.TestCase):
                                  '--numeric-sqli-development-manifest', second_manifest, '--out', root / 'numeric-reused.json')
             self.assertNotEqual(numeric_reused.returncode, 0)
             self.assertIn('Numeric SQLi development source cannot be reused', numeric_reused.stderr)
+            probe_args = [*numeric_args, '--numeric-sqli-development-mode', '--sqli-probe-indicators']
+            probe_run = run(*probe_args, '--sqli-probe-development-mode', '--out', root / 'probe-dev.json')
+            self.assertEqual(probe_run.returncode, 0, probe_run.stderr)
+            self.assertTrue(all(g['no_longer_flagged'] == 0 for g in json.loads((root / 'probe-dev.json').read_text())['groups']))
+            probe_reused = run(*probe_args, '--sqli-probe-development-manifest', source / 'manifest.json',
+                               '--sqli-probe-development-manifest', second_manifest, '--out', root / 'probe-reused.json')
+            self.assertNotEqual(probe_reused.returncode, 0)
+            self.assertIn('SQLi probe development source cannot be reused', probe_reused.stderr)
 
 
 if __name__ == '__main__': unittest.main()
